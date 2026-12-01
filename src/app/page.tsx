@@ -217,7 +217,7 @@ export default function Home() {
   // instead of waiting out the 3 s debounce.
   const handleUpdateRows = useCallback((updatesById: Record<string, Partial<AdRow>>, opts?: { saveNow?: boolean }) => {
     const current = localCampaignRef.current;
-    if (!current) return;
+    if (!current || isLocked) return;
     const updatedRows = current.rows.map(row =>
       updatesById[row.id] ? { ...row, ...updatesById[row.id] } : row
     );
@@ -228,7 +228,7 @@ export default function Home() {
     if (opts?.saveNow) {
       void flushPendingSave();
     }
-  }, [debouncedSave, flushPendingSave]);
+  }, [isLocked, debouncedSave, flushPendingSave]);
 
   // Use local state for display (more responsive), fall back to Firestore state
   const displayCampaign = localCampaignState || activeCampaign;

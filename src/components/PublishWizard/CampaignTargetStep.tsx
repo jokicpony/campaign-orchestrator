@@ -16,6 +16,8 @@ interface CampaignTargetStepProps {
     onCampaignTemplateIdChange: (id: string) => void;
     campaignTokenValues: Record<string, string>;
     onCampaignTokenValuesChange: React.Dispatch<React.SetStateAction<Record<string, string>>>;
+    lastPushedCampaignName: string;
+    onCampaignNameAssembled: (name: string) => void;
 }
 
 interface MetaCampaign {
@@ -86,6 +88,8 @@ export function CampaignTargetStep({
     onCampaignTemplateIdChange: setCampaignTemplateId,
     campaignTokenValues,
     onCampaignTokenValuesChange: setCampaignTokenValues,
+    lastPushedCampaignName,
+    onCampaignNameAssembled,
 }: CampaignTargetStepProps) {
     const [campaignsLoad, setCampaignsLoad] = useState<Loaded<MetaCampaign> | null>(null);
     const [adSetsLoad, setAdSetsLoad] = useState<Loaded<MetaAdSet> | null>(null);
@@ -120,18 +124,16 @@ export function CampaignTargetStep({
         return parts.length > 0 ? parts.join(activeCampaignTemplate.separator) : '';
     }, [activeCampaignTemplate, campaignTokenValues, settings.campaignType, campaignTypes]);
 
-    // Push assembled name to wizard settings only when it actually changes
-    // (or on first mount when no custom edit exists yet), so returning from
-    // Step 2 never clobbers manual edits.
-    const lastAssembledRef = useRef<string>(assembledCampaignName);
-    const pushCampaignName = useEffectEvent((name: string) => onUpdate({ campaignName: name }));
+    // Push assembled name to wizard settings on initial mount and whenever
+    // template tokens change — never clobbering manual edits when returning
+    // from Step 2 (because lastPushedCampaignName lives in PublishWizard).
+    const pushCampaignName = useEffectEvent((name: string) => onCampaignNameAssembled(name));
     useEffect(() => {
         if (!hasTemplates || !assembledCampaignName) return;
-        if (assembledCampaignName !== lastAssembledRef.current) {
-            lastAssembledRef.current = assembledCampaignName;
+        if (assembledCampaignName !== lastPushedCampaignName) {
             pushCampaignName(assembledCampaignName);
         }
-    }, [assembledCampaignName, hasTemplates]);
+    }, [assembledCampaignName, hasTemplates, lastPushedCampaignName]);
 
     // Meta lists are keyed by what they were loaded for, so loading is derived
     // (nothing set synchronously in an effect) and a late answer for an old

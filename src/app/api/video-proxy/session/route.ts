@@ -13,6 +13,11 @@ import {
  *
  * DELETE /api/video-proxy/session — clears the session cookie on sign-out.
  */
+function isHttpsRequest(request: NextRequest): boolean {
+    const proto = request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+    return proto === 'https' || request.nextUrl.protocol === 'https:';
+}
+
 export async function POST(request: NextRequest) {
     const authed = await requireAuth(request);
     if (authed instanceof NextResponse) return authed;
@@ -26,19 +31,19 @@ export async function POST(request: NextRequest) {
     response.cookies.set(VIDEO_PROXY_SESSION_COOKIE, session, {
         httpOnly: true,
         sameSite: 'strict',
-        secure: process.env.NODE_ENV === 'production',
+        secure: isHttpsRequest(request),
         path: '/api/video-proxy',
         maxAge: VIDEO_PROXY_SESSION_TTL_SECONDS,
     });
     return response;
 }
 
-export async function DELETE() {
+export async function DELETE(request: NextRequest) {
     const response = NextResponse.json({ ok: true });
     response.cookies.set(VIDEO_PROXY_SESSION_COOKIE, '', {
         httpOnly: true,
         sameSite: 'strict',
-        secure: process.env.NODE_ENV === 'production',
+        secure: isHttpsRequest(request),
         path: '/api/video-proxy',
         maxAge: 0,
     });

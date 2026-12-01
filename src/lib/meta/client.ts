@@ -189,7 +189,7 @@ export async function getAdAccounts(
                 id: acc.id,
                 accountId: acc.account_id,
                 name: acc.name,
-                businessName: acc.business_name,
+                ...(acc.business_name !== undefined && { businessName: acc.business_name }),
                 currency: acc.currency,
                 timezoneId: acc.timezone_id,
                 timezoneName: acc.timezone_name,
@@ -808,7 +808,9 @@ export async function getPages(accessToken: string): Promise<MetaPage[]> {
             ...result.data.map((page: PageData) => ({
                 id: page.id,
                 name: page.name,
-                instagramAccountId: page.instagram_business_account?.id,
+                ...(page.instagram_business_account?.id !== undefined && {
+                    instagramAccountId: page.instagram_business_account.id,
+                }),
             }))
         );
 

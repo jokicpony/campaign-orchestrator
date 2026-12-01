@@ -287,6 +287,7 @@ export function PublishWizard({
         globalSettings.defaultCampaignNamingTemplateId || globalSettings.campaignNamingTemplates?.[0]?.id || '';
     const [campaignTemplateId, setCampaignTemplateId] = useState(defaultCampaignTemplateId);
     const [campaignTokenValues, setCampaignTokenValues] = useState<Record<string, string>>({});
+    const [lastPushedCampaignName, setLastPushedCampaignName] = useState('');
 
     // Ads already sent to Meta are left out unless the person asks to send them again:
     // publishing them a second time makes duplicate ads.
@@ -786,6 +787,13 @@ export function PublishWizard({
                 return started;
             };
 
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            const noteRateLimit = (data: any) => {
+                if (isMetaRateLimit(data?.errorCode ?? data?.details?.code) || looksRateLimited(data?.error)) {
+                    rateLimitedRef.current = true;
+                }
+            };
+
             // Wait for each video once per batch, checking abort/rate-limit between asks.
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             type Readiness = { ok: true } | { ok: false; permanent?: boolean; data: any };
@@ -809,6 +817,7 @@ export function PublishWizard({
                         if (status === 'error') return { ok: false, permanent: true, data: { error: 'Video failed processing on Meta' } };
                         if (status === 'timeout' && ask < VIDEO_EXTRA_WAITS) continue;
                         if (status === 'timeout') return { ok: false, data: { error: 'Video is still processing on Meta' } };
+                        noteRateLimit(data);
                         return { ok: false, data };
                     }
                 })().catch((err): Readiness => ({ ok: false, data: { error: err instanceof Error ? err.message : 'Video check failed' } }));
@@ -819,12 +828,6 @@ export function PublishWizard({
                     }
                 });
                 return started;
-            };
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            const noteRateLimit = (data: any) => {
-                if (isMetaRateLimit(data?.errorCode ?? data?.details?.code) || looksRateLimited(data?.error)) {
-                    rateLimitedRef.current = true;
-                }
             };
 
             // Process each ad — pipelines run concurrently via a bounded pool.
@@ -1055,9 +1058,11 @@ export function PublishWizard({
                     const uniqueVideoIds = [...new Set(videoIds)];
                     if (uniqueVideoIds.length > 0) {
                         const readinessChecks = await Promise.all(uniqueVideoIds.map(readyOnce));
+                        for (const r of readinessChecks) {
+                            if (!r.ok) noteRateLimit(r.data);
+                        }
                         const failedReady = readinessChecks.find(r => !r.ok);
                         if (failedReady && !failedReady.ok) {
-                            noteRateLimit(failedReady.data);
                             return {
                                 rowId: ad.id,
                                 adName,
@@ -1245,6 +1250,7 @@ export function PublishWizard({
         setValidation({ status: 'idle', meta: { valid: null }, drive: { valid: null } });
         setCampaignTemplateId(defaultCampaignTemplateId);
         setCampaignTokenValues({});
+        setLastPushedCampaignName('');
         abortPublishRef.current = false;
         rateLimitedRef.current = false;
         recoveredFromNewCampaignRef.current = false;
@@ -1331,6 +1337,11 @@ export function PublishWizard({
                                     onCampaignTemplateIdChange={setCampaignTemplateId}
                                     campaignTokenValues={campaignTokenValues}
                                     onCampaignTokenValuesChange={setCampaignTokenValues}
+                                    lastPushedCampaignName={lastPushedCampaignName}
+                                    onCampaignNameAssembled={(name) => {
+                                        setLastPushedCampaignName(name);
+                                        updateSettings({ campaignName: name });
+                                    }}
                                 />
                             </div>
                         )}

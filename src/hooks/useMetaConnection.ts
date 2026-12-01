@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { authedFetch } from '@/lib/api/authedFetch';
 import { useAuth } from '@/components/AuthContext';
 import { doc, setDoc, onSnapshot } from 'firebase/firestore';
@@ -36,6 +36,7 @@ export function useMetaConnection(): UseMetaConnectionReturn {
     // Read any Meta OAuth callback status once at initialization (the server
     // callback already persisted `users/{uid}/integrations/meta`, which onSnapshot reads).
     const [error, setError] = useState<string | null>(() => consumeMetaCallback()?.error ?? null);
+    const hasCallbackErrorRef = useRef<boolean>(error !== null);
 
     // Subscribe to connection changes. The signed-out case is handled by
     // deriving the returned values below instead of setting state in the
@@ -66,7 +67,7 @@ export function useMetaConnection(): UseMetaConnectionReturn {
                         connectedAt: data.connectedAt?.toDate?.() || new Date(data.connectedAt),
                     } as MetaConnection;
                     setConnection(connectionData);
-                    setError(null);
+                    if (!hasCallbackErrorRef.current) setError(null);
                 } else {
                     console.warn('[MetaConnection] Token expired:', expiresAt.toISOString());
                     setConnection(null);

@@ -60,10 +60,10 @@ export function getServerFirestore(): Firestore {
     }
 
     if (authClient) {
-        firestore = new Firestore({ projectId, authClient });
+        firestore = new Firestore({ projectId, authClient, ignoreUndefinedProperties: true });
     } else {
         // Local dev / ADC. Firestore resolves the project from ADC if unset.
-        firestore = new Firestore(projectId ? { projectId } : {});
+        firestore = new Firestore({ ...(projectId ? { projectId } : {}), ignoreUndefinedProperties: true });
     }
     return firestore;
 }

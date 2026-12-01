@@ -7,35 +7,46 @@ import { getCachedThumbnailUrl } from '@/lib/firebase/thumbnailCache';
 /**
  * Resolves permanent thumbnail URLs for row assets that are missing them.
  *
- * Runs once per campaign load, computes a `driveFileId -> permanentThumbnailUrl`
- * map, and passes it with the originating `campaignId` so the caller can patch
- * only those assets onto the latest rows without clobbering concurrent edits
- * or writing into a different campaign after a tab switch.
+ * Runs once per campaign load (surviving StrictMode double-mounts and in-flight
+ * row edits), computes a `driveFileId -> permanentThumbnailUrl` map, and passes
+ * it with the originating `campaignId` so the caller can patch only those
+ * assets onto the latest rows without clobbering concurrent edits or writing
+ * into a different campaign after a tab switch.
  */
 export function useThumbnailResolver(
     campaign: Campaign | null,
     onResolved: (campaignId: string, urlByDriveFileId: Record<string, string>) => void
 ) {
     const resolvedCampaignId = useRef<string | null>(null);
+    const rowsRef = useRef(campaign?.rows);
     const onResolvedRef = useRef(onResolved);
-    useEffect(() => { onResolvedRef.current = onResolved; });
+    useEffect(() => {
+        rowsRef.current = campaign?.rows;
+        onResolvedRef.current = onResolved;
+    });
+
+    const campaignId = campaign?.id ?? null;
+    const hasRows = (campaign?.rows?.length ?? 0) > 0;
 
     useEffect(() => {
-        const campaignId = campaign?.id;
-        if (!campaignId || !campaign.rows?.length) return;
+        if (!campaignId || !hasRows) return;
         if (resolvedCampaignId.current === campaignId) return;
-        resolvedCampaignId.current = campaignId;
+        const rows = rowsRef.current;
+        if (!rows?.length) return;
 
         // Collect unique Drive file IDs missing a permanent URL
         const missingIds = new Set<string>();
-        for (const row of campaign.rows) {
+        for (const row of rows) {
             for (const asset of row.assets ?? []) {
                 if (!asset.permanentThumbnailUrl && asset.driveFileId) {
                     missingIds.add(asset.driveFileId);
                 }
             }
         }
-        if (missingIds.size === 0) return;
+        if (missingIds.size === 0) {
+            resolvedCampaignId.current = campaignId;
+            return;
+        }
 
         let cancelled = false;
         (async () => {
@@ -46,6 +57,7 @@ export function useThumbnailResolver(
                 })
             );
             if (cancelled) return;
+            resolvedCampaignId.current = campaignId;
             const resolved: Record<string, string> = {};
             for (const entry of entries) {
                 if (entry) resolved[entry[0]] = entry[1];
@@ -56,5 +68,5 @@ export function useThumbnailResolver(
         })();
 
         return () => { cancelled = true; };
-    }, [campaign?.id, campaign?.rows]);
+    }, [campaignId, hasRows]);
 }

@@ -66,7 +66,7 @@ export function AssetPickerPopover({
             const preferredLeft = rect.right + 8;
             const left = Math.max(MARGIN, Math.min(preferredLeft, window.innerWidth - POPOVER_W - MARGIN));
             const top = Math.max(MARGIN, Math.min(rect.top, window.innerHeight - POPOVER_H - MARGIN));
-            setCoords({ top, left });
+            setCoords(prev => (prev && prev.top === top && prev.left === left ? prev : { top, left }));
         };
         update();
         window.addEventListener('resize', update);

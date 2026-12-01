@@ -562,7 +562,7 @@ export function ReviewMode({ campaign, onUpdateRow, onUpdateRows, globalSettings
             </AnimatePresence>
 
             {/* Carousel Container — scrolls vertically for tall cards while keeping header & dots pinned */}
-            <div className="flex-1 min-h-0 flex items-start xl:items-center justify-center relative overflow-y-auto overflow-x-hidden px-4 py-4">
+            <div className="flex-1 min-h-0 flex items-start justify-center relative overflow-y-auto overflow-x-hidden px-4 py-4">
                 {/* Cards Container */}
                 <div className="flex items-center justify-center w-full max-w-4xl xl:max-w-6xl relative my-auto">
                     {/* Previous card (blurred peek) */}
@@ -651,7 +651,10 @@ export function ReviewMode({ campaign, onUpdateRow, onUpdateRows, globalSettings
                             Clear
                         </button>
                         <button
-                            onClick={() => setShowPublishWizard(true)}
+                            onClick={() => {
+                                setWizardIncludeSent(selectedAds.length > 0 && selectedAds.every(a => !!a.lastPublishedAt));
+                                setShowPublishWizard(true);
+                            }}
                             className="flex items-center gap-2 px-5 py-2.5 rounded-lg bg-gradient-to-r from-cyan-500 to-teal-500 text-white font-semibold hover:from-cyan-400 hover:to-teal-400 transition-all shadow-[0_0_20px_rgba(34,211,238,0.5)] hover:shadow-[0_0_30px_rgba(34,211,238,0.7)] animate-pulse"
                         >
                             <Upload className="w-4 h-4" />

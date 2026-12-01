@@ -391,26 +391,28 @@ export function useCampaigns(): UseCampaignsReturn {
         // queued for the next change and doesn't hold up the other campaigns.
         const drain = (async () => {
             const failed = new Set<string>();
-            for (;;) {
-                const id = [...queue.keys()].find(k => !failed.has(k));
-                if (!id) break;
-                const batch = queue.get(id)!;
-                queue.delete(id);
+            try {
+                for (;;) {
+                    const id = [...queue.keys()].find(k => !failed.has(k));
+                    if (!id) break;
+                    const batch = queue.get(id)!;
+                    queue.delete(id);
 
-                try {
-                    setSaving(true);
-                    await updateCampaignInFirestore(id, batch);
-                    setCampaigns(prev =>
-                        prev.map(c => (c.id === id ? { ...c, ...batch, updatedAt: new Date() } : c))
-                    );
-                } catch (err) {
-                    queue.set(id, { ...batch, ...queue.get(id) });
-                    failed.add(id);
-                    console.error('Failed to update campaign:', err);
-                    setError('Save failed — retrying on next change');
-                } finally {
-                    setSaving(queue.size > 0);
+                    try {
+                        setSaving(true);
+                        await updateCampaignInFirestore(id, batch);
+                        setCampaigns(prev =>
+                            prev.map(c => (c.id === id ? { ...c, ...batch, updatedAt: new Date() } : c))
+                        );
+                    } catch (err) {
+                        queue.set(id, { ...batch, ...queue.get(id) });
+                        failed.add(id);
+                        console.error('Failed to update campaign:', err);
+                        setError('Save failed — retrying on next change');
+                    }
                 }
+            } finally {
+                setSaving(false);
             }
         })();
 

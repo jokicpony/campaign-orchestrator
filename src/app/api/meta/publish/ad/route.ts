@@ -857,7 +857,7 @@ export async function POST(request: NextRequest) {
                     },
                     ...(videoThumbnailUrl && { image_url: videoThumbnailUrl }),
                 };
-            } else if (firstImageHash) {
+            } else if (adType === 'single_image' && firstImageHash) {
                 objectStorySpec.link_data = {
                     link: destinationUrl,
                     image_hash: firstImageHash,

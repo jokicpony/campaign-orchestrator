@@ -354,6 +354,7 @@ export default function Home() {
             onUpdateRows={handleUpdateRows}
             globalSettings={globalSettings}
             shortcutsDisabled={isSettingsOpen}
+            publishLocked={isLocked}
           />
         ) : (
           <div className="flex items-center justify-center h-full text-foreground-muted">

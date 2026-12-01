@@ -551,15 +551,18 @@ export function PublishWizard({
 
             // Wait for each video once per batch, checking abort/rate-limit between asks.
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            type Readiness = { ok: true } | { ok: false; permanent?: boolean; data: any };
+            type Readiness = { ok: true } | { ok: false; permanent?: boolean; stopped?: boolean; data: any };
             const readiness = new Map<string, Promise<Readiness>>();
             const readyOnce = (videoId: string): Promise<Readiness> => {
                 const known = readiness.get(videoId);
                 if (known) return known;
                 const started = (async (): Promise<Readiness> => {
                     for (let ask = 0; ; ask++) {
-                        if (abortPublishRef.current || rateLimitedRef.current) {
-                            return { ok: false, data: { error: rateLimitedRef.current ? 'Meta request limit' : 'Stopped by user' } };
+                        if (rateLimitedRef.current) {
+                            return { ok: false, data: { error: 'Meta request limit' } };
+                        }
+                        if (abortPublishRef.current) {
+                            return { ok: false, stopped: true, data: { error: 'Stopped' } };
                         }
                         const res = await authedFetch('/api/meta/video-ready', {
                             method: 'POST',
@@ -777,6 +780,15 @@ export function PublishWizard({
                             if (!r.ok) noteRateLimit(r.data);
                         }
                         const failedReady = readinessChecks.find(r => !r.ok);
+                        if (failedReady && !failedReady.ok && failedReady.stopped) {
+                            return {
+                                rowId: ad.id,
+                                adName,
+                                success: false,
+                                error: 'Stopped before publishing',
+                                errorDetail: 'You stopped the batch while Meta was still processing this ad\'s video. Publish it again to finish.',
+                            };
+                        }
                         if (failedReady && !failedReady.ok) {
                             return {
                                 rowId: ad.id,
@@ -838,6 +850,20 @@ export function PublishWizard({
                     }
 
                     if (publishData?.success) {
+                        const successResult: AdPublishResult = {
+                            rowId: ad.id,
+                            adName,
+                            success: true,
+                            metaAdId: publishData.adId,
+                            ...(publishData.warning && { warning: publishData.warning }),
+                        };
+                        // Persist each successful ad immediately (before the Drive renames)
+                        // so closing/reloading mid-batch never loses lastPublishedAt.
+                        if (onPublishComplete && !reportedRowIds.has(ad.id)) {
+                            reportedRowIds.add(ad.id);
+                            onPublishComplete([successResult]);
+                        }
+
                         // Rename Drive files only after Meta confirms the ad; each file renames at most once per batch.
                         if (driveAccessToken) {
                             const toRename: Array<{ fileId: string; newName: string }> = [];
@@ -869,20 +895,6 @@ export function PublishWizard({
                                     })
                                 );
                             }
-                        }
-
-                        const successResult: AdPublishResult = {
-                            rowId: ad.id,
-                            adName,
-                            success: true,
-                            metaAdId: publishData.adId,
-                            ...(publishData.warning && { warning: publishData.warning }),
-                        };
-                        // Persist each successful ad immediately so closing/reloading
-                        // mid-batch never loses lastPublishedAt for earlier ads.
-                        if (onPublishComplete && !reportedRowIds.has(ad.id)) {
-                            reportedRowIds.add(ad.id);
-                            onPublishComplete([successResult]);
                         }
                         return successResult;
                     } else {

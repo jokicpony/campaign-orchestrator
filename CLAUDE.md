@@ -113,6 +113,11 @@ storage.rules      — thumbnail-cache rules, same allowlist (deploy by hand)
 - **Rows live inside the campaign document** (`campaigns/{id}.rows[]`);
   `page.tsx` debounces saves (3 s) bound to the originating campaign ID.
   Call `flushPendingSave()` before anything that changes the active campaign.
+  The screen's copy (`localCampaignState`) is the truth until every save has
+  landed (`hasPendingEdits`); change rows through `debouncedSave`, never a
+  bare `updateCampaign`. Until Dec 2026 a save coming back replaced the
+  screen with its older copy, which dropped published marks when ads
+  finished close together.
 - **Ids from the browser go through `isMetaId` / `isDriveFileId`**
   (`src/lib/server/ids.ts`) before they're put into a Graph or Drive URL path.
 - **No external state management** — React hooks and props.
@@ -199,8 +204,13 @@ Things that aren't obvious from the code but cost time when forgotten.
 - **One upload per Drive file per batch** (`transferOnce` in the wizard).
 - **Shared Drives need `supportsAllDrives=true`** on every Drive call.
 - **`maxDuration = 300`** on the publish and upload routes needs Vercel Pro.
-- **Stop mid-publish** finishes ads in flight; campaigns and ad sets already
-  created stay in Meta.
+- **Stop mid-publish** finishes ads in flight, except ones still waiting on
+  Meta to process a video (they end as "Stopped before publishing");
+  campaigns and ad sets already created stay in Meta.
+- **Each ad's published mark saves the moment Meta confirms it**
+  (`onPublishComplete` → `saveNow`), before the Drive renames. Review hides
+  Publish while a teammate holds the campaign lock, because the marks
+  couldn't be saved and a republish would duplicate the ads.
 
 ### Firebase, auth and settings
 

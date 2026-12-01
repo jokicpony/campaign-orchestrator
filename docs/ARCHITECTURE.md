@@ -143,10 +143,12 @@ paired with an `HttpOnly`, HMAC-signed `mco_video_session` cookie minted by
 Campaign tabs across the top are shared Firestore documents. A reload reopens
 the campaign you last had open in that browser (or the first tab). Opening one
 acquires an **atomic soft lock** (`runTransaction`, 10 minutes, refreshed every
-2) so two people don't overwrite each other; others see a view-only banner and
-both edits and saves are blocked while locked. Edits apply locally at once and
-save to Firestore after 3 seconds of quiet (`src/app/page.tsx`), bound to the
-campaign ID they came from. Pending edits flush before anything changes the
+2) so two people don't overwrite each other; others see a view-only banner,
+both edits and saves are blocked while locked, and Review hides Publish for
+them (a published mark that can't be saved would let the ad be published
+twice). Edits apply locally at once and save to Firestore after 3 seconds of
+quiet (`src/app/page.tsx`), bound to the campaign ID they came from; the
+screen's copy stays the truth until every save has landed. Pending edits flush before anything changes the
 open campaign (switching, adding, closing or archiving a tab) and warn on tab
 close. Pending saves queue per campaign (`useCampaigns`).
 
@@ -297,9 +299,10 @@ four steps, then a results screen.
         confirmed row sharing a file renames it (`renameClaims`).
    - Hitting a Meta rate limit (codes 4, 17, 32, 613, 80000–80014) halts new
      ads immediately and marks remaining ads "Not started". Stop finishes ads
-     in flight.
+     in flight, except ones still waiting on Meta to process a video.
    - Each published ad incrementally saves `lastPublishedAt` and `metaAdId` to
-     Firestore right away (no data loss if the tab closes mid-batch).
+     Firestore right away, before the Drive renames (no data loss if the tab
+     closes mid-batch).
 
 Every Meta error is logged with its full envelope (`fbtrace_id`, subcode,
 user message, payload) via `serializeMetaError` (`src/lib/logger.ts`), tagged

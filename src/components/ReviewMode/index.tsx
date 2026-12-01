@@ -17,6 +17,8 @@ interface ReviewModeProps {
     globalSettings: GlobalPromptSettings;
     /** Disable Review keyboard shortcuts while an outer modal (e.g. Settings) is open. */
     shortcutsDisabled?: boolean;
+    /** A teammate holds the campaign lock: published marks couldn't be saved, so publishing is off. */
+    publishLocked?: boolean;
 }
 
 // Priority sort: builder responded (needs reviewer attention) > pending > reviewed
@@ -30,7 +32,7 @@ function getRowPriority(row: AdRow): number {
     return 1; // Pending/needs changes in middle
 }
 
-export function ReviewMode({ campaign, onUpdateRow, onUpdateRows, globalSettings, shortcutsDisabled = false }: ReviewModeProps) {
+export function ReviewMode({ campaign, onUpdateRow, onUpdateRows, globalSettings, shortcutsDisabled = false, publishLocked = false }: ReviewModeProps) {
     const { user, driveAccessToken } = useAuth();
     const [currentIndex, setCurrentIndex] = useState(0);
     const [showOverview, setShowOverview] = useState(false);
@@ -289,7 +291,7 @@ export function ReviewMode({ campaign, onUpdateRow, onUpdateRows, globalSettings
                             shortcutsDisabled={anyModalOpen}
                         />
                     )}
-                    {reviewedRows.length > 0 && (
+                    {reviewedRows.length > 0 && !publishLocked && (
                         <div ref={publishMenuRef} className="relative flex items-stretch shrink-0">
                             {readyRows.length > 0 ? (
                                 <>
@@ -625,7 +627,7 @@ export function ReviewMode({ campaign, onUpdateRow, onUpdateRows, globalSettings
 
             {/* Selection Action Bar */}
             <AnimatePresence>
-                {selectedRowIds.size > 0 && !publishingFromHeader && (
+                {selectedRowIds.size > 0 && !publishingFromHeader && !publishLocked && (
                     <motion.div
                         initial={{ y: 100, opacity: 0 }}
                         animate={{ y: 0, opacity: 1 }}

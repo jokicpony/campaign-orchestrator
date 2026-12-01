@@ -6,12 +6,12 @@ Meta changes its API. How the system works is in
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
 Where things are in the app: **Settings** opens from your avatar menu (top
-right). Its tabs: Connections, Ad Setup, Copywriter (brand voice, target
-personas, kill list, and Gemini model choice), Usage (team AI tokens and
-estimated cost), and Archived (including the optional 6-month idle-campaign
-auto-delete toggle). Build/Review is the toggle in the header; publishing
-starts from Review Mode (**Publish / Republish** in the header, or selecting
-ads in Overview).
+right) or from the Settings pill in the Copywriter's Context Ribbon. Its tabs:
+Connections, Ad Setup, Copywriter (model choice, brand voice, target personas,
+kill list, custom angle presets), Usage (team AI tokens and estimated cost),
+and Archived (including the optional 6-month idle-campaign auto-delete toggle).
+Build/Review is the toggle in the header; publishing starts from Review Mode
+(**Publish / Republish** in the header, or selecting ads in Overview).
 
 ## Users
 
@@ -217,6 +217,7 @@ the Campaign Context notes instead. Google Drive/Docs links must be shared as
 - **Three ads publish at a time** (`PUBLISH_CONCURRENCY`), conservative for
   Meta's rate limits, with per-batch upload and video-ready deduplication.
 - **Gemini-only Copywriter with one team key** — keeps setup simple, enables
-  prefix caching across a campaign's conversation, and tracks team usage in one
-  place; product facts come from Campaign Context links rather than a separate
-  product catalog.
+  prefix caching across a campaign, and tracks team usage in one place. Steered
+  via built-in and custom team angle presets, plain-English tweaks, per-ad
+  creative notes, and Campaign Context links/notes right inside the Copywriter
+  (em dashes and en dashes are removed silently in both the prompt and parser).

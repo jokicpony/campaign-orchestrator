@@ -1,10 +1,28 @@
 # Setup — building your own instance
 
 A start-to-finish guide to running Campaign Orchestrator for your own team:
-your own repository, Firebase project, Meta app and Vercel deployment. Expect
-an afternoon, much of it in Meta's developer console. Day-to-day running is in
-[OPERATIONS.md](OPERATIONS.md); how the pieces connect is in
-[ARCHITECTURE.md](ARCHITECTURE.md).
+your own private repository, Firebase project, Meta app, and Vercel deployment.
+Expect an afternoon (most of it clicking through Meta's developer console).
+Day-to-day running is in [OPERATIONS.md](OPERATIONS.md); how the pieces connect
+is in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Deploying with an AI coding agent
+
+If you're setting this up with Claude Code, Cursor, Codex, or Antigravity,
+share this file with your agent and work through the steps together. The table
+below splits what your agent can run via CLI from what you need to click in a
+browser console:
+
+| Step | Who does it | What gets produced |
+|---|---|---|
+| **1. Private repo & deployment config** | Agent (CLI) + You (create empty private repo) | Your private GitHub repo, `deployment.ts` defaults |
+| **2. Vercel project** | You (Vercel UI) | Production domain, team slug, project name, OIDC Team mode enabled |
+| **3. Firebase & rules** | You (Firebase Console) + Agent (edit & deploy rules via `firebase-tools`) | Project ID, 6 `NEXT_PUBLIC_FIREBASE_*` values, deployed rules |
+| **4. GCP Drive & Workload Identity** | Agent (runs `gcloud` commands for your project) | `GCP_PROJECT_NUMBER`, `GCP_SERVICE_ACCOUNT_EMAIL`, `vercel-pool` / `vercel-provider` |
+| **5. Meta developer app** | You (developers.facebook.com) | `NEXT_PUBLIC_META_APP_ID`, `META_APP_SECRET`, OAuth redirect URI |
+| **6. Vercel env vars & redeploy** | You (Vercel UI) or Agent (`vercel env add`) | Live production deployment |
+| **7. Transcode function (optional)** | Agent (builds & deploys via `gcloud`) | `VIDEO_TRANSCODE_FUNCTION_URL`, `TRANSCODE_API_KEY` |
+| **8. First run & paused test publish** | You (in browser) | Verified Meta connection, Copywriter key, and paused test ad |
 
 Do the steps in order; later ones need values from earlier ones. Keep a
 scratch list of what you collect — most of it ends up in Vercel's environment
@@ -243,13 +261,14 @@ then redeploy. Later updates: `PROJECT_ID=<project-id> bash functions/transcode-
    ad account and Page. The star makes an ad account the team default.
 3. **Settings → Ad Setup:** ad naming and campaign naming templates, URL
    parameters (UTMs), Audience Defaults (minimum age).
-4. **Settings → Copywriter:** brand voice, target personas, kill list, and
-   Gemini model choice.
+4. **Settings → Copywriter:** brand voice, target personas, kill list, custom
+   angle presets, and Gemini model choice.
 5. Create a campaign tab, open **Assets** and paste a Google Drive folder URL,
-   build an ad in **Assembly** (optionally add product links in **Campaign
-   Context** and try **Fill this ad**), switch to **Review** and **Approve**
-   it, then click **Publish** to send it to a new test campaign. Everything is
-   created **paused** — check it in Ads Manager, then delete it.
+   build an ad in **Assembly** (optionally add product links/notes in the
+   Copywriter's **Context** ribbon, add a 1-line creative note, and try **Fill**
+   or **Fill all empty**), switch to **Review** and **Approve** it, then click
+   **Publish** to send it to a new test campaign. Everything is created
+   **paused** — check it in Ads Manager, then delete it.
 
 If something fails, see [OPERATIONS.md → When something breaks](OPERATIONS.md#when-something-breaks).
 

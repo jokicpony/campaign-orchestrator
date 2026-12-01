@@ -66,20 +66,21 @@ src/
                      auth/meta, ai/*, drive/rename, thumbnail*, video-proxy/*,
                      campaigns/cleanup
   components/
-    BuildMode/     — AssemblyLine (rows; Focus = one ad + FocusCreative, or All ads),
-                     CampaignContext (links + notes, beside New ad), AssetLibrary (Drive),
-                     Offline Ad Namer (AdNamer.tsx), Palette (selected ad; Copy =
-                     Top performers | Copywriter | Write your own; Active), CopyTarget (Use)
-    ReviewMode/    — review cards, top QC strip, comment threads, Publish/Republish dropdown
+    BuildMode/     — AssemblyLine (AdRow + AdNamingDrawer + AdRowCompactAsset + FocusCreative; Focus or All ads),
+                     Copywriter (Copy Workbench: live Context Ribbon, collapsible CampaignContext drawer,
+                     mode pills, angle presets, Fill & Fill all empty), AssetLibrary (Drive),
+                     Offline Ad Namer (AdNamer.tsx), Palette (single-level tabs: Copywriter | Top performers |
+                     Library [inline Write own + Active]), CopyTarget (Use)
+    ReviewMode/    — ReviewCard (feed preview + top URL/CTA QC strip), ReviewActions, comment threads, Publish/Republish
     PublishWizard/ — the 4-step publish flow + results; index.tsx holds publishOneAd
-    Settings/      — the Settings modal tabs (Connections, Ad Setup, Copywriter, Usage, Archived)
+    Settings/      — SettingsModal (supports initialTab) + Connections, Ad Setup (NamingTemplateEditor), Copywriter, Usage, Archived
     MediaStacks.tsx — multi-media stack visual
     ReadyBadge.tsx  — "Ready" / "N to fix" beside an ad name (Build and Review)
     SingleSizes.tsx — a single ad's sizes and their placements
     copyType.ts    — headline (blue) / primary text (orange) colors, used everywhere copy shows
   lib/
-    meta/          — Graph client, constants (API version), multiMedia (stacks + payload),
-                     topCopy (which imported Top performers to keep)
+    meta/          — metaGraph (Graph client + errors), constants (API version), adCreatives (creative specs),
+                     publishHelpers (upload/ready/rename), multiMedia (stacks + payload), topCopy (Top performers)
     server/        — verifyAuth, metaAuth, metaTokenStore, gcpFirestore, safeFetch (public pages only),
                      streamBody, videoProxySession, oauthState, ids, aiUsage, campaignCleanup
     firebase/      — client Firestore + settings + thumbnail cache
@@ -273,6 +274,16 @@ Things that aren't obvious from the code but cost time when forgotten.
   the address actually connected to, on every redirect. Never swap it for plain
   `fetch`.
 - **The kill list is enforced on the output**, not just in the prompt.
+- **Em dashes & en dashes are stripped silently** (`RULES` +
+  `sanitizeCopyPunctuation` in `src/lib/ai/prompts.ts`; numeric ranges like
+  `28–45` become `28-45`).
+- **Custom angle presets & per-ad creative notes:** team presets live in
+  `settings/global.copyPresets` (Settings → Copywriter) and combine with the
+  workbench tweak box (`combineDirection`). `AdRow.creativeNote` flows into
+  `buildRowMessage` as `"What's in this creative: ..."`.
+- **`Fill all empty` shares context across rows**: sequential batch fill reuses
+  fetched context pages and reads latest `rowsRef` between rows so `teamPicks`
+  includes copy just placed into earlier ads.
 - **Length rules must agree**: the prompt's primary text lengths (`RULES` and
   `fillVariety` in `prompts.ts`: 125 by default, long-form 800–2,000), the
   row's quiet past-125 note and red past 2,200 (`META_CHAR_LIMITS`), and the

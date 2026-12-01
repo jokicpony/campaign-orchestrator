@@ -5,6 +5,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/server/verifyAuth';
+import { isMetaId } from '@/lib/server/ids';
 import { requireMetaToken } from '@/lib/server/metaAuth';
 import { logger, serializeError, serializeMetaError } from '@/lib/logger';
 
@@ -38,7 +39,10 @@ export async function POST(request: NextRequest) {
         const accessToken = await requireMetaToken(authed.uid);
         if (accessToken instanceof NextResponse) return accessToken;
 
-        const body = await request.json();
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== 'object') {
+            return NextResponse.json({ error: 'Invalid JSON request body' }, { status: 400 });
+        }
         const {
             adAccountId,
             campaignId,
@@ -67,8 +71,17 @@ export async function POST(request: NextRequest) {
                 { status: 400 }
             );
         }
+        if (!isMetaId(adAccountId) || !isMetaId(campaignId)) {
+            return NextResponse.json({ error: 'Invalid adAccountId or campaignId' }, { status: 400 });
+        }
+        if (pixelId && !isMetaId(pixelId)) {
+            return NextResponse.json({ error: 'Invalid pixelId' }, { status: 400 });
+        }
+        if (pageId && !isMetaId(pageId)) {
+            return NextResponse.json({ error: 'Invalid pageId' }, { status: 400 });
+        }
 
-        if (!name) {
+        if (typeof name !== 'string' || !name.trim()) {
             return NextResponse.json(
                 { error: 'Ad Set name is required' },
                 { status: 400 }
@@ -85,25 +98,35 @@ export async function POST(request: NextRequest) {
             );
         }
 
+        if (budgetLevel === 'adset' && dailyBudget !== undefined && dailyBudget !== null) {
+            const budgetNum = Number(dailyBudget);
+            if (!Number.isFinite(budgetNum) || budgetNum <= 0) {
+                return NextResponse.json(
+                    { error: 'dailyBudget must be a positive number' },
+                    { status: 400 }
+                );
+            }
+        }
+
         logger.info('adset', 'Creating ad set', { name, campaignId, dailyBudget, budgetLevel, optimizationGoal, pixelId, conversionEvent, startTime });
 
         // Build ad set payload
         const adSetPayload: Record<string, string> = {
-            name,
+            name: name.trim(),
             campaign_id: campaignId,
-            billing_event: billingEvent,
-            optimization_goal: optimizationGoal,
+            billing_event: String(billingEvent),
+            optimization_goal: String(optimizationGoal),
             status: 'PAUSED',
         };
 
         // Scheduled start time
-        if (startTime) {
+        if (typeof startTime === 'string' && startTime) {
             adSetPayload.start_time = startTime;
         }
 
         // Only set budget on ad set when NOT using CBO
-        if (budgetLevel === 'adset' && dailyBudget) {
-            const budgetInCents = Math.round(dailyBudget * 100);
+        if (budgetLevel === 'adset' && Number.isFinite(Number(dailyBudget)) && Number(dailyBudget) > 0) {
+            const budgetInCents = Math.round(Number(dailyBudget) * 100);
             adSetPayload.daily_budget = budgetInCents.toString();
         }
 
@@ -113,7 +136,6 @@ export async function POST(request: NextRequest) {
         }
 
         // Attribution spec — required for non-sales objectives
-        // Awareness/Engagement: Meta only supports (1d_click, 0d_view) — no view-through
         if (objective === 'OUTCOME_AWARENESS' || objective === 'OUTCOME_ENGAGEMENT') {
             adSetPayload.attribution_spec = JSON.stringify([{
                 event_type: 'CLICK_THROUGH',
@@ -123,34 +145,24 @@ export async function POST(request: NextRequest) {
 
         // Add promoted_object — type depends on campaign objective
         if (pixelId && needsPixel) {
-            // Sales/conversion campaigns (incl. VALUE/ROAS): pixel-based promoted object
             adSetPayload.promoted_object = JSON.stringify({
                 pixel_id: pixelId,
                 custom_event_type: conversionEvent || 'PURCHASE',
             });
         } else if (pageId && objective !== 'OUTCOME_SALES') {
-            // Awareness/Traffic/Engagement campaigns: page-based promoted object
             adSetPayload.promoted_object = JSON.stringify({
                 page_id: pageId,
             });
         }
 
-
-        // Targeting. Housing/Employment/Financial categories FORBID age and
-        // gender restrictions — Meta rejects the ad set if age_min/age_max are
-        // present — so omit them there, and state advantage_audience explicitly
-        // (0 = no audience expansion, matching prior behavior). Otherwise apply
-        // the configured age floor (DEFAULT_AGE_MIN, see config/deployment.ts).
-        // ASC uses geo-only + floor; Standard also sets an age ceiling.
+        // Targeting
         const hasRestrictedCategory = Array.isArray(specialAdCategories) &&
             specialAdCategories.some((c: string) => RESTRICTED_TARGETING_CATEGORIES.has(c));
-        const targeting: Record<string, unknown> = { geo_locations: { countries } };
+        const safeCountries = Array.isArray(countries) && countries.length > 0 ? countries : DEFAULT_TARGET_COUNTRIES;
+        const targeting: Record<string, unknown> = { geo_locations: { countries: safeCountries } };
         if (hasRestrictedCategory) {
             targeting.targeting_automation = { advantage_audience: 0 };
         } else {
-            // Sanitize bounds so a bad/missing value can't produce an invalid ad
-            // set: clamp to Meta's 13–65 range and never let the floor exceed the
-            // ceiling. Standard ad sets get both; ASC uses the floor only.
             const floor = clampAge(ageMin, DEFAULT_AGE_MIN);
             targeting.age_min = floor;
             if (!isASC) targeting.age_max = Math.max(floor, clampAge(ageMax, 65));
@@ -158,15 +170,11 @@ export async function POST(request: NextRequest) {
         adSetPayload.targeting = JSON.stringify(targeting);
 
         // Bid strategy: only set at ad set level when NOT using CBO
-        // Per Meta docs: "If you do not enable campaign budget optimization,
-        // you should set bid_strategy at ad set level."
         if (budgetLevel === 'adset') {
             adSetPayload.bid_strategy = 'LOWEST_COST_WITHOUT_CAP';
         }
 
-        // Create the ad set
         const params = new URLSearchParams(adSetPayload);
-        params.append('access_token', accessToken);
 
         logger.debug('adset', 'API request', { url: `${GRAPH_API_BASE}/${adAccountId}/adsets`, payload: adSetPayload, isASC });
 
@@ -174,12 +182,16 @@ export async function POST(request: NextRequest) {
             `${GRAPH_API_BASE}/${adAccountId}/adsets`,
             {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                headers: {
+                    'Content-Type': 'application/x-www-form-urlencoded',
+                    Authorization: `Bearer ${accessToken}`,
+                },
                 body: params.toString(),
+                signal: AbortSignal.timeout(30_000),
             }
         );
 
-        const result = await response.json();
+        const result = await response.json().catch(() => ({}));
 
         logger.debug('adset', 'API response', { status: response.status, result });
 
@@ -190,8 +202,7 @@ export async function POST(request: NextRequest) {
                 payload: adSetPayload,
             });
 
-            // Check for token expiration
-            if (result.error?.code === 190) {
+            if (result.error?.code === 190 || result.error?.code === 102) {
                 return NextResponse.json(
                     { error: 'Meta access token expired', code: 'TOKEN_EXPIRED' },
                     { status: 401 }
@@ -200,9 +211,10 @@ export async function POST(request: NextRequest) {
 
             return NextResponse.json(
                 {
-                    error: result.error?.message || 'Failed to create ad set',
+                    error: result.error?.message || `Failed to create ad set (${response.status})`,
                     errorType: result.error?.type,
                     errorCode: result.error?.code,
+                    details: result.error,
                     fullResponse: result,
                 },
                 { status: 400 }
@@ -214,14 +226,13 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({
             success: true,
             adSetId: result.id,
-            name,
+            name: name.trim(),
         });
 
     } catch (error) {
         logger.error('adset', 'Creation error', { error: serializeError(error) });
-        const message = error instanceof Error ? error.message : 'Unknown error';
         return NextResponse.json(
-            { error: message },
+            { error: 'Failed to create ad set' },
             { status: 500 }
         );
     }

@@ -22,6 +22,8 @@ interface UseMetaConnectionReturn {
 interface FetchTopPerformersOptions {
     datePreset?: MetaDatePreset;
     limit?: number;
+    /** Only ads whose ad or campaign name contains this (matched by Meta). */
+    productFilter?: string;
 }
 
 /**
@@ -31,7 +33,9 @@ export function useMetaConnection(): UseMetaConnectionReturn {
     const { user } = useAuth();
     const [connection, setConnection] = useState<MetaConnection | null>(null);
     const [loading, setLoading] = useState(true);
-    const [error, setError] = useState<string | null>(null);
+    // Read any Meta OAuth callback status once at initialization (the server
+    // callback already persisted `users/{uid}/integrations/meta`, which onSnapshot reads).
+    const [error, setError] = useState<string | null>(() => consumeMetaCallback()?.error ?? null);
 
     // Subscribe to connection changes. The signed-out case is handled by
     // deriving the returned values below instead of setting state in the
@@ -69,7 +73,6 @@ export function useMetaConnection(): UseMetaConnectionReturn {
                     setError('Meta connection expired. Please reconnect.');
                 }
             } else {
-                console.log('[MetaConnection] No connection document found for user:', user.uid);
                 setConnection(null);
             }
             setLoading(false);
@@ -80,35 +83,6 @@ export function useMetaConnection(): UseMetaConnectionReturn {
         });
 
         return () => unsubscribe();
-    }, [user]);
-
-    // Handle OAuth callback from URL (after redirect from Meta)
-    useEffect(() => {
-        async function handleOAuthCallback() {
-            if (!user) return;
-
-            const result = consumeMetaCallback();
-            if (!result) return;
-
-            if (result.error) {
-                setError(result.error);
-                return;
-            }
-
-            if (result.connection) {
-                try {
-                    // Store in Firestore (onSnapshot will pick this up)
-                    const docRef = doc(db, 'users', user.uid, 'integrations', 'meta');
-                    await setDoc(docRef, result.connection);
-                    setError(null);
-                } catch (err) {
-                    console.error('Failed to save Meta connection:', err);
-                    setError('Failed to save connection data');
-                }
-            }
-        }
-
-        handleOAuthCallback();
     }, [user]);
 
     // Fetch top performing ads
@@ -130,6 +104,7 @@ export function useMetaConnection(): UseMetaConnectionReturn {
                 adAccountId: connection.selectedAdAccountId,
                 datePreset: options.datePreset || 'last_90d',
                 limit: options.limit || 50,
+                productFilter: options.productFilter,
             }),
         });
 

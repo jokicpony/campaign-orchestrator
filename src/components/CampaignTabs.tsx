@@ -4,6 +4,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { motion, Reorder, AnimatePresence } from 'framer-motion';
 import { Plus, Eye, Undo2, Redo2, GripVertical, Loader2, Check, ChevronDown, Archive, Trash2, Hammer } from 'lucide-react';
 import { Campaign } from '@/types';
+import { daysUntilDeletion, deletionLabel } from '@/lib/campaignRetention';
 import { UserMenu } from './UserMenu';
 import { DeleteCampaignModal } from './DeleteCampaignModal';
 
@@ -56,6 +57,7 @@ export function CampaignTabs({
     const [showSaved, setShowSaved] = useState(false);
     const [displaySaving, setDisplaySaving] = useState(false);
     const [openDropdownId, setOpenDropdownId] = useState<string | null>(null);
+    const [now] = useState(() => new Date());
     const dropdownRef = useRef<HTMLDivElement>(null);
     const savingStartTimeRef = React.useRef<number>(0);
 
@@ -94,14 +96,17 @@ export function CampaignTabs({
         const minDisplayTime = 500;
         const remainingTime = Math.max(0, minDisplayTime - elapsed);
 
+        let hideTimer: ReturnType<typeof setTimeout> | null = null;
         const timer = setTimeout(() => {
             setDisplaySaving(false);
             setShowSaved(true);
-            // Hide "Saved" after 2 seconds
-            setTimeout(() => setShowSaved(false), 2000);
+            hideTimer = setTimeout(() => setShowSaved(false), 2000);
         }, remainingTime);
 
-        return () => clearTimeout(timer);
+        return () => {
+            clearTimeout(timer);
+            if (hideTimer) clearTimeout(hideTimer);
+        };
     }, [saving, displaySaving]);
 
     const startEdit = (campaign: Campaign) => {
@@ -157,7 +162,7 @@ export function CampaignTabs({
             )}
 
             {/* Tabs - Reorderable */}
-            <div className="flex-1 flex items-center overflow-visible">
+            <div className="flex-1 min-w-0 flex items-center overflow-x-auto">
                 <Reorder.Group
                     as="div"
                     axis="x"
@@ -206,6 +211,18 @@ export function CampaignTabs({
                                     {campaign.name}
                                 </span>
                             )}
+
+                            {(() => {
+                                const days = campaign.id === activeCampaignId ? null : daysUntilDeletion(campaign, now);
+                                return days !== null && (
+                                    <span
+                                        className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-500/15 text-amber-400 whitespace-nowrap"
+                                        title="No one has opened this in 6 months. Open it to keep it."
+                                    >
+                                        {deletionLabel(days)}
+                                    </span>
+                                );
+                            })()}
 
                             {/* Dropdown menu button */}
                             {campaigns.length > 1 && (

@@ -21,18 +21,17 @@ variables (step 6), each described in `.env.example`.
   non-commercial use. Publishing routes run for up to 300 seconds. As written,
   the app runs on Vercel only (see "Hosting somewhere other than Vercel").
 - A **GitHub** account for your copy of the code.
-- At least one AI key — [Gemini](https://aistudio.google.com/apikey),
-  [Anthropic](https://console.anthropic.com/) or
-  [OpenAI](https://platform.openai.com/api-keys) — or let each user add their
-  own in Settings.
+- A **[Gemini API key](https://aistudio.google.com/apikey)** for the AI
+  copywriter and Campaign Context page summaries.
 - Locally: Node.js 22.6+, the [`gcloud` CLI](https://cloud.google.com/sdk/docs/install)
   (`gcloud auth login`) and the Firebase CLI (via `npx firebase-tools`,
   `npx firebase-tools login`).
 
 ## 1. Make your own private copy of the repository
 
-You'll commit your team's email allowlist into `firestore.rules`, so use a
-**private** repository — a GitHub fork of a public repo is always public.
+You'll commit your team's email allowlist into `firestore.rules` and
+`storage.rules`, so use a **private** repository — a GitHub fork of a public
+repo is always public.
 
 1. On GitHub, create an empty **private** repository.
 2. Push this code to it, keeping this repo as `upstream` for upgrades:
@@ -50,7 +49,7 @@ Per-deployment values in code — change them now if they don't fit:
 
 - `src/lib/config/deployment.ts` — `DEFAULT_TARGET_COUNTRIES` (`['US']`) and
   the fallback minimum age `DEFAULT_AGE_MIN` (18; the real value is a
-  setting).
+  setting — raise this if your product is age-restricted, e.g. 21 for alcohol).
 - `firestore.rules` and `storage.rules` — your team (step 3).
 
 ## 2. Create the Vercel project (no configuration yet)
@@ -82,7 +81,10 @@ One Google Cloud project serves as the Firebase project.
    Authorized domains:** add your production domain from step 2.
 4. **Firestore Database → Create database:** keep the database ID
    `(default)`, Standard edition, Native mode, a region near you.
-5. **Your team, in the rules.** Edit `isTeamMember()` in **both**
+5. **Storage → Get started** (default bucket) **before** deploying rules. It
+   caches thumbnails at `thumbnails/{driveFileId}.jpg`; if Storage isn't set up
+   the app still works, just slower.
+6. **Your team, in the rules.** Edit `isTeamMember()` in **both**
    `firestore.rules` and `storage.rules` to your domain and/or individual
    emails (a domain like `gmail.com` would admit everyone on it). Commit, then:
    ```bash
@@ -91,21 +93,19 @@ One Google Cloud project serves as the Firebase project.
    ```
    (`firebase.json` points the CLI at both files.) Firestore rules let team
    members share campaigns and settings, keep each user's data private, and
-   deny every client access to `serverSecrets`.
-6. **Storage → Get started** (default bucket) **before** that deploy. It caches
-   thumbnails at `thumbnails/{driveFileId}.jpg`; if Storage isn't set up the
-   app still works, just slower.
+   deny every client access to `serverSecrets` and `aiUsage`.
 7. **Project settings → General → Your apps → Add app → Web:** copy the
    config — the six `NEXT_PUBLIC_FIREBASE_*` values (public by design; the
    rules protect the data).
 
 ## 4. Google Cloud — Drive and keyless server access
 
-API routes read and write `serverSecrets` (each user's Meta token and personal
-AI keys) as a service account **without a key file**: Vercel's per-deployment
-OIDC token is exchanged for short-lived Google credentials (Workload Identity
-Federation; Vercel's guide: [Connect to GCP](https://vercel.com/docs/oidc/gcp)).
-Run as a project Owner:
+API routes read and write `serverSecrets` (each user's Meta token),
+`users/{uid}/integrations/meta`, `aiUsage`, and `campaignCleanup` as a service
+account **without a key file**: Vercel's per-deployment OIDC token is exchanged
+for short-lived Google credentials (Workload Identity Federation; Vercel's
+guide: [Connect to GCP](https://vercel.com/docs/oidc/gcp)). Run as a project
+Owner:
 
 ```bash
 PROJECT=<project-id>
@@ -141,10 +141,9 @@ echo "GCP_PROJECT_NUMBER=$PNUM  GCP_SERVICE_ACCOUNT_EMAIL=$SA"
 ```
 
 Because the binding names the production environment, preview deployments
-can't reach `serverSecrets`: Meta features return 503 and AI generation fails
-there. (To allow previews you'd add a second binding with
-`environment:preview`, preview environment variables, and the preview domain
-in Firebase's authorized domains and Meta's redirect URIs.)
+can't reach `serverSecrets`: Meta features return 503 there (the Copywriter
+still works anywhere `GEMINI_API_KEY` is set, though usage logging requires
+Firestore).
 
 **Keep the project's IAM list as small as your team allowlist:** anyone with
 Owner, Editor or Firestore access on the project can read every user's stored
@@ -184,11 +183,12 @@ token.
 | `NEXT_PUBLIC_FIREBASE_API_KEY` … `NEXT_PUBLIC_FIREBASE_APP_ID` | the six values from step 3.7 |
 | `NEXT_PUBLIC_META_APP_ID`, `META_APP_SECRET` | step 5.5 |
 | `META_REDIRECT_URI` | `https://<your domain>/api/auth/meta/callback` |
+| `NEXT_PUBLIC_APP_URL` | `https://<your domain>` (recommended so OAuth redirects always use your canonical origin) |
 | `AUTHORIZED_EMAIL_DOMAINS` and/or `AUTHORIZED_EMAILS` | the same people as the rules — **without these every API call is denied** |
 | `GCP_PROJECT_ID` | the project ID |
 | `GCP_PROJECT_NUMBER`, `GCP_SERVICE_ACCOUNT_EMAIL` | printed at the end of step 4 |
 | `GCP_WORKLOAD_IDENTITY_POOL_ID`, `GCP_WORKLOAD_IDENTITY_POOL_PROVIDER_ID` | `vercel-pool`, `vercel-provider` |
-| `GEMINI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | at least one, unless every user brings their own |
+| `GEMINI_API_KEY` | your team's Gemini API key |
 
 Then **Deployments → ⋯ → Redeploy**. `NEXT_PUBLIC_*` values are baked in at
 build time, so redeploy whenever they change. If the Workload Identity
@@ -199,7 +199,7 @@ rather than falling back.
 
 Videos over 50 MB can be routed through a Cloud Function that re-encodes them
 with ffmpeg and uploads them to Meta. Without it everything works, but very
-large videos may be rejected by Meta.
+large videos may be rejected by Meta or exceed the Next.js route's memory cap.
 
 ```bash
 PROJECT=<project-id>
@@ -220,7 +220,8 @@ gcloud secrets add-iam-policy-binding transcode-api-key --project=$PROJECT \
 (cd functions/transcode-and-upload && npm ci && npm run build)
 gcloud functions deploy transcode-and-upload --gen2 --region=us-central1 --project=$PROJECT \
   --runtime=nodejs22 --source=functions/transcode-and-upload --entry-point=transcodeAndUpload \
-  --trigger-http --memory=2Gi --timeout=540s --set-build-env-vars=GOOGLE_NODE_RUN_SCRIPTS="" \
+  --trigger-http --memory=2Gi --concurrency=1 --timeout=540s \
+  --set-build-env-vars=GOOGLE_NODE_RUN_SCRIPTS="" \
   --service-account=$FN_SA --allow-unauthenticated \
   --set-secrets=TRANSCODE_API_KEY=transcode-api-key:latest
 ```
@@ -242,12 +243,13 @@ then redeploy. Later updates: `PROJECT_ID=<project-id> bash functions/transcode-
    ad account and Page. The star makes an ad account the team default.
 3. **Settings → Ad Setup:** ad naming and campaign naming templates, URL
    parameters (UTMs), Audience Defaults (minimum age).
-4. **Settings → Brand Voice, Products, Personas, Modifiers:** context for the
-   AI co-writer.
+4. **Settings → Copywriter:** brand voice, target personas, kill list, and
+   Gemini model choice.
 5. Create a campaign tab, open **Assets** and paste a Google Drive folder URL,
-   build a row, switch to **Review** and mark it reviewed, then **Publish
-   Selected** to a new test campaign. Everything is created **paused** — check
-   it in Ads Manager, then delete it.
+   build an ad in **Assembly** (optionally add product links in **Campaign
+   Context** and try **Fill this ad**), switch to **Review** and **Approve**
+   it, then click **Publish** to send it to a new test campaign. Everything is
+   created **paused** — check it in Ads Manager, then delete it.
 
 If something fails, see [OPERATIONS.md → When something breaks](OPERATIONS.md#when-something-breaks).
 

@@ -1,96 +1,57 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/server/verifyAuth';
 import { logger, serializeError } from '@/lib/logger';
+import { fetchGoogleThumb, readResponseBytes } from '@/lib/server/streamBody';
+
+const MAX_BYTES = 10 * 1024 * 1024; // 10 MB
 
 /**
  * POST /api/thumbnail
- * 
- * Fetches a thumbnail from an external URL and returns it as base64.
- * This avoids CORS issues when fetching from lh3.googleusercontent.com.
- * 
- * Body: { url: string }
- * Returns: { data: string } (base64 data URL)
+ *
+ * Fetches a thumbnail from an allowed Google thumbnail URL and returns it as
+ * a base64 data URL. Follows redirects manually so every hop stays on an
+ * allowed Google host and caps bytes incrementally while streaming.
  */
 export async function POST(request: NextRequest) {
     const authed = await requireAuth(request);
     if (authed instanceof NextResponse) return authed;
 
     try {
-        const body = await request.json();
-        const { url } = body;
+        const body = await request.json().catch(() => null);
+        const url = typeof body?.url === 'string' ? body.url : '';
 
         if (!url) {
             return NextResponse.json({ error: 'Missing url parameter' }, { status: 400 });
         }
 
-        // SSRF guard: only proxy Google-served thumbnail hosts. Without this,
-        // the route is an open fetch proxy for arbitrary URLs.
-        let parsed: URL;
-        try {
-            parsed = new URL(url);
-        } catch {
-            return NextResponse.json({ error: 'Invalid url' }, { status: 400 });
+        const fetched = await fetchGoogleThumb(url);
+        if ('error' in fetched) {
+            return NextResponse.json({ error: fetched.error }, { status: fetched.status });
         }
-        const isAllowedHost = (u: URL): boolean =>
-            u.protocol === 'https:' && (
-                u.hostname.endsWith('.googleusercontent.com') ||
-                u.hostname === 'drive.google.com'
-            );
+        const { response } = fetched;
 
-        if (!isAllowedHost(parsed)) {
-            return NextResponse.json({ error: 'URL host not allowed' }, { status: 400 });
-        }
-
-        // Follow redirects MANUALLY so the host allowlist is re-checked on every
-        // hop. A bare fetch() follows redirects automatically, so an allowed
-        // Google host that 3xx-redirects off-domain would let this route read an
-        // arbitrary/internal URL and hand the body back — an SSRF read primitive.
-        const MAX_REDIRECTS = 3;
-        const MAX_BYTES = 10 * 1024 * 1024; // 10 MB
-        let target = parsed.toString();
-        let response: Response | null = null;
-        for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-            const r = await fetch(target, { redirect: 'manual' });
-            if (r.status >= 300 && r.status < 400) {
-                const location = r.headers.get('location');
-                if (!location) break;
-                let next: URL;
-                try {
-                    next = new URL(location, target);
-                } catch {
-                    return NextResponse.json({ error: 'Invalid redirect target' }, { status: 400 });
-                }
-                if (!isAllowedHost(next)) {
-                    return NextResponse.json({ error: 'Redirect to a disallowed host' }, { status: 400 });
-                }
-                target = next.toString();
-                continue;
-            }
-            response = r;
-            break;
-        }
-
-        if (!response) {
-            return NextResponse.json({ error: 'Too many redirects' }, { status: 502 });
-        }
         if (!response.ok) {
+            await response.body?.cancel().catch(() => {});
             return NextResponse.json(
                 { error: `Failed to fetch: ${response.status}` },
                 { status: response.status }
             );
         }
 
-        const declaredLength = Number(response.headers.get('content-length') || 0);
-        if (declaredLength > MAX_BYTES) {
+        // Only raster images become data URLs — fail closed when Content-Type is absent.
+        const rawContentType = response.headers.get('content-type') || '';
+        const contentType = rawContentType.split(';')[0].trim().toLowerCase();
+        if (!/^image\/(jpeg|png|gif|webp)$/.test(contentType)) {
+            await response.body?.cancel().catch(() => {});
+            return NextResponse.json({ error: 'Not an image' }, { status: 415 });
+        }
+
+        const buffer = await readResponseBytes(response, MAX_BYTES);
+        if (!buffer) {
             return NextResponse.json({ error: 'Thumbnail too large' }, { status: 413 });
         }
 
-        const buffer = await response.arrayBuffer();
-        if (buffer.byteLength > MAX_BYTES) {
-            return NextResponse.json({ error: 'Thumbnail too large' }, { status: 413 });
-        }
-        const contentType = response.headers.get('content-type') || 'image/jpeg';
-        const base64 = Buffer.from(buffer).toString('base64');
+        const base64 = buffer.toString('base64');
         const dataUrl = `data:${contentType};base64,${base64}`;
 
         return NextResponse.json({ data: dataUrl });

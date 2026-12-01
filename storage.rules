@@ -15,15 +15,15 @@ service firebase.storage {
     function isTeamMember() {
       return request.auth != null
         && request.auth.token.email_verified == true
-        && (request.auth.token.email.matches('.*@your-company[.]com$')
-            || request.auth.token.email == 'teammate@example.com');
+        && (request.auth.token.email.lower().matches('^[^@]+@your-company[.]com$')
+            || request.auth.token.email.lower() == 'teammate@example.com');
     }
 
     match /thumbnails/{file} {
       allow read: if isTeamMember();
       allow write: if isTeamMember()
         && request.resource.size < 5 * 1024 * 1024
-        && request.resource.contentType.matches('image/.*');
+        && request.resource.contentType.matches('image/(jpeg|png|webp|gif)');
     }
 
     match /{allPaths=**} {

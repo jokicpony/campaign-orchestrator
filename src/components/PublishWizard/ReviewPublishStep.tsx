@@ -3,6 +3,8 @@
 import React, { useState } from 'react';
 import { CheckCircle, XCircle, ExternalLink, Loader2, AlertTriangle, FolderOpen, Circle, ChevronDown, ChevronRight, StopCircle } from 'lucide-react';
 import { AdRow, CTA_OPTIONS, DEFAULT_AD_TYPES } from '@/types';
+import { publishedAssets } from '@/lib/meta/multiMedia';
+import { safeHttpUrl } from '@/lib/url';
 import { WizardSettings, AdPublishResult, PublishProgress } from './index';
 
 interface ReviewPublishStepProps {
@@ -80,13 +82,6 @@ export function ReviewPublishStep({
     const successCount = publishResults?.filter(r => r.success).length ?? 0;
     const failCount = publishResults?.filter(r => !r.success).length ?? 0;
 
-    // Debug: Log the IDs being used for the Meta campaign link
-    console.log('ReviewPublishStep - Meta link IDs:', {
-        metaAdAccountId,
-        metaCampaignId,
-        cleanedAdAccountId: metaAdAccountId?.replace(/^act_/, '')
-    });
-
     return (
         <div className="space-y-6">
             {/* Publishing Progress - Step-by-step view */}
@@ -116,8 +111,8 @@ export function ReviewPublishStep({
                             </div>
                         )}
 
-                        {/* Ad Set Step - only show for new campaigns */}
-                        {settings.targetType === 'new' && (
+                        {/* Ad Set Step - show for new campaigns or existing campaign + new ad set */}
+                        {(settings.targetType === 'new' || (settings.targetType === 'existing' && settings.adSetMode === 'new')) && (
                             <div className="flex items-center gap-3">
                                 {publishProgress.adSetStatus === 'done' ? (
                                     <CheckCircle className="w-5 h-5 text-green-500 flex-shrink-0" />
@@ -191,9 +186,9 @@ export function ReviewPublishStep({
                                         <span>View Campaign in Meta</span>
                                     </a>
                                 )}
-                                {driveFolderUrl && (
+                                {safeHttpUrl(driveFolderUrl) && (
                                     <a
-                                        href={driveFolderUrl}
+                                        href={safeHttpUrl(driveFolderUrl)!}
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         className="flex items-center gap-2 px-4 py-2 rounded-lg bg-background-tertiary hover:bg-background border border-border text-foreground-muted hover:text-foreground transition-colors text-sm"
@@ -269,9 +264,9 @@ export function ReviewPublishStep({
                                         <span>View Campaign in Meta</span>
                                     </a>
                                 )}
-                                {driveFolderUrl && (
+                                {safeHttpUrl(driveFolderUrl) && (
                                     <a
-                                        href={driveFolderUrl}
+                                        href={safeHttpUrl(driveFolderUrl)!}
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         className="flex items-center gap-2 px-4 py-2 rounded-lg bg-background-tertiary hover:bg-background border border-border text-foreground-muted hover:text-foreground transition-colors text-sm"
@@ -380,13 +375,7 @@ export function ReviewPublishStep({
                                     {isNewCampaign && (
                                         <div>
                                             <span className="text-foreground-muted text-xs">Initial Status</span>
-                                            <p className="font-medium text-foreground">
-                                                {settings.initialStatus === 'ACTIVE' ? (
-                                                    <span className="text-green-400">Active</span>
-                                                ) : (
-                                                    <span className="text-amber-400">Paused</span>
-                                                )}
-                                            </p>
+                                            <p className="font-medium text-amber-400">Paused</p>
                                         </div>
                                     )}
                                 </div>
@@ -594,9 +583,9 @@ export function ReviewPublishStep({
                                                     <span className="truncate" title={getEffectiveUrl(ad) || 'No URL set'}>
                                                         {getEffectiveUrl(ad) || '—'}
                                                     </span>
-                                                    {getEffectiveUrl(ad) && (
+                                                    {safeHttpUrl(getEffectiveUrl(ad)) && (
                                                         <a
-                                                            href={getEffectiveUrl(ad)}
+                                                            href={safeHttpUrl(getEffectiveUrl(ad))!}
                                                             target="_blank"
                                                             rel="noopener noreferrer"
                                                             className="p-1 rounded hover:bg-background opacity-0 group-hover:opacity-100 transition-opacity flex-shrink-0"
@@ -608,7 +597,7 @@ export function ReviewPublishStep({
                                                 </div>
                                             </td>
                                             <td className="px-4 py-3">{getEffectiveCta(ad)}</td>
-                                            <td className="px-4 py-3">{ad.assets.length}</td>
+                                            <td className="px-4 py-3">{publishedAssets(ad.adType, ad.assets).length}</td>
                                             <td className="px-4 py-3">{ptCount} PT, {hlCount} HL{hlUnused > 0 && <span className="text-amber-500"> (+{hlUnused} unused)</span>}</td>
                                             {publishResults && (
                                                 <td className="px-4 py-3">
@@ -642,7 +631,9 @@ export function ReviewPublishStep({
                                                                     : <ChevronRight className="w-3 h-3 flex-shrink-0" />
                                                             )}
                                                         </button>
-                                                    ) : null}
+                                                    ) : (
+                                                        <span className="text-xs text-foreground-muted">Skipped</span>
+                                                    )}
                                                 </td>
                                             )}
                                         </tr>

@@ -6,60 +6,55 @@ import { getCachedThumbnailUrl } from '@/lib/firebase/thumbnailCache';
 
 /**
  * Resolves permanent thumbnail URLs for row assets that are missing them.
- * 
- * This handles the case where:
- * - Assets were assigned to rows before the thumbnail cache was built
- * - The old cachedThumbnail (base64) was stripped from Firestore
- * - The old thumbnailUrl (Drive) has expired
- * - But the thumbnail IS in Firebase Storage (just not linked yet)
- * 
- * Runs once per campaign load, patches assets, and saves back to Firestore.
+ *
+ * Runs once per campaign load, computes a `driveFileId -> permanentThumbnailUrl`
+ * map, and passes it with the originating `campaignId` so the caller can patch
+ * only those assets onto the latest rows without clobbering concurrent edits
+ * or writing into a different campaign after a tab switch.
  */
 export function useThumbnailResolver(
     campaign: Campaign | null,
-    onUpdate: (updates: Partial<Campaign>) => void
+    onResolved: (campaignId: string, urlByDriveFileId: Record<string, string>) => void
 ) {
     const resolvedCampaignId = useRef<string | null>(null);
+    const onResolvedRef = useRef(onResolved);
+    useEffect(() => { onResolvedRef.current = onResolved; });
 
     useEffect(() => {
-        if (!campaign?.id || !campaign.rows?.length) return;
+        const campaignId = campaign?.id;
+        if (!campaignId || !campaign.rows?.length) return;
+        if (resolvedCampaignId.current === campaignId) return;
+        resolvedCampaignId.current = campaignId;
 
-        // Only resolve once per campaign load
-        if (resolvedCampaignId.current === campaign.id) return;
-        resolvedCampaignId.current = campaign.id;
+        // Collect unique Drive file IDs missing a permanent URL
+        const missingIds = new Set<string>();
+        for (const row of campaign.rows) {
+            for (const asset of row.assets ?? []) {
+                if (!asset.permanentThumbnailUrl && asset.driveFileId) {
+                    missingIds.add(asset.driveFileId);
+                }
+            }
+        }
+        if (missingIds.size === 0) return;
 
+        let cancelled = false;
         (async () => {
-            let hasUpdates = false;
-            const updatedRows = await Promise.all(
-                campaign.rows.map(async (row) => {
-                    if (!row.assets?.length) return row;
-
-                    const updatedAssets = await Promise.all(
-                        row.assets.map(async (asset) => {
-                            // Skip if already has a permanent URL
-                            if (asset.permanentThumbnailUrl) return asset;
-
-                            // Skip if no driveFileId to look up
-                            if (!asset.driveFileId) return asset;
-
-                            // Check Firebase Storage for a cached thumbnail
-                            const permanentUrl = await getCachedThumbnailUrl(asset.driveFileId);
-                            if (permanentUrl) {
-                                hasUpdates = true;
-                                return { ...asset, permanentThumbnailUrl: permanentUrl };
-                            }
-
-                            return asset;
-                        })
-                    );
-
-                    return { ...row, assets: updatedAssets };
+            const entries = await Promise.all(
+                [...missingIds].map(async (driveFileId) => {
+                    const url = await getCachedThumbnailUrl(driveFileId);
+                    return url ? ([driveFileId, url] as const) : null;
                 })
             );
-
-            if (hasUpdates) {
-                onUpdate({ rows: updatedRows });
+            if (cancelled) return;
+            const resolved: Record<string, string> = {};
+            for (const entry of entries) {
+                if (entry) resolved[entry[0]] = entry[1];
+            }
+            if (Object.keys(resolved).length > 0) {
+                onResolvedRef.current(campaignId, resolved);
             }
         })();
-    }, [campaign?.id, campaign?.rows, onUpdate]);
+
+        return () => { cancelled = true; };
+    }, [campaign?.id, campaign?.rows]);
 }

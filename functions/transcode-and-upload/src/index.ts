@@ -1,8 +1,9 @@
 import * as ff from '@google-cloud/functions-framework';
 import type { Request, Response } from '@google-cloud/functions-framework';
-import { createWriteStream, createReadStream, unlinkSync, statSync } from 'fs';
+import { createWriteStream, unlinkSync, statSync } from 'fs';
+import { open } from 'fs/promises';
 import { pipeline } from 'stream/promises';
-import { Readable } from 'stream';
+import { Readable, Transform } from 'stream';
 import { spawn } from 'child_process';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -11,11 +12,17 @@ import { randomUUID, timingSafeEqual } from 'crypto';
 // ── Constants ────────────────────────────────────────────────────────────────
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
-// Keep in lockstep with src/lib/meta/constants.ts (v24 expires Oct 6, 2026)
+// Keep in lockstep with src/lib/meta/constants.ts
 const GRAPH_API_VERSION = 'v25.0';
 const GRAPH_API_BASE = `https://graph.facebook.com/${GRAPH_API_VERSION}`;
 
-
+// Gen2 Cloud Run /tmp is RAM-backed against the 2 GiB instance limit.
+// Cap downloads to leave headroom for FFmpeg + the transcoded output.
+const MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024; // 1 GiB
+const MAX_CHUNK_BYTES = 100 * 1024 * 1024; // 100 MiB safety ceiling per Meta chunk
+const MAX_UPLOAD_CHUNKS = 500;
+const FFMPEG_TIMEOUT_MS = 420_000; // 7 min (within 540 s function timeout)
+const STDERR_MAX_CHARS = 8_000;
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -27,13 +34,38 @@ interface TranscodeRequest {
     fileName?: string;
 }
 
+interface MetaErrorEnvelope {
+    message?: string;
+    type?: string;
+    code?: number;
+    error_subcode?: number;
+    error_user_title?: string;
+    error_user_msg?: string;
+    fbtrace_id?: string;
+}
+
 interface TranscodeResponse {
     success: boolean;
     videoId?: string;
     status?: string;
     error?: string;
+    errorCode?: number;
+    details?: MetaErrorEnvelope;
     originalSize?: number;
     transcodedSize?: number;
+}
+
+class MetaUploadError extends Error {
+    readonly code?: number;
+    readonly httpStatus: number;
+    readonly details?: MetaErrorEnvelope;
+    constructor(message: string, httpStatus: number, details?: MetaErrorEnvelope) {
+        super(message);
+        this.name = 'MetaUploadError';
+        this.httpStatus = httpStatus;
+        this.code = details?.code;
+        this.details = details;
+    }
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -44,8 +76,8 @@ function log(phase: string, message: string, data?: Record<string, unknown>) {
 }
 
 /**
- * Download a file from Google Drive to a local temp path.
- * Returns the path and the file size in bytes.
+ * Download a file from Google Drive to a local temp path while enforcing a
+ * streaming byte cap so oversized files cannot OOM the RAM-backed /tmp volume.
  */
 async function downloadFromDrive(
     driveFileId: string,
@@ -56,20 +88,42 @@ async function downloadFromDrive(
 
     const res = await fetch(
         `${DRIVE_API_BASE}/files/${driveFileId}?alt=media&supportsAllDrives=true`,
-        { headers: { Authorization: `Bearer ${googleAccessToken}` } },
+        {
+            headers: { Authorization: `Bearer ${googleAccessToken}` },
+            signal: AbortSignal.timeout(180_000),
+        },
     );
 
     if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
         throw new Error(`Drive download failed: HTTP ${res.status}`);
+    }
+
+    const declared = Number(res.headers.get('content-length') || 0);
+    if (Number.isFinite(declared) && declared > MAX_DOWNLOAD_BYTES) {
+        await res.body?.cancel().catch(() => {});
+        throw new Error(`Source video exceeds ${Math.round(MAX_DOWNLOAD_BYTES / 1048576)} MB limit`);
     }
 
     if (!res.body) {
         throw new Error('Drive response has no body');
     }
 
+    let total = 0;
+    const limiter = new Transform({
+        transform(chunk: Buffer, _encoding, cb) {
+            total += chunk.length;
+            if (total > MAX_DOWNLOAD_BYTES) {
+                cb(new Error(`Source video exceeds ${Math.round(MAX_DOWNLOAD_BYTES / 1048576)} MB limit`));
+                return;
+            }
+            cb(null, chunk);
+        },
+    });
+
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const nodeReadable = Readable.fromWeb(res.body as any);
-    await pipeline(nodeReadable, createWriteStream(destPath));
+    await pipeline(nodeReadable, limiter, createWriteStream(destPath));
 
     const { size } = statSync(destPath);
     log('download', 'Drive download complete', { driveFileId, bytes: size });
@@ -77,60 +131,78 @@ async function downloadFromDrive(
 }
 
 /**
- * Transcode a video using FFmpeg to Meta's recommended spec.
- * Output: H.264, 1080p max, 8 Mbps cap, AAC audio, MP4 container.
+ * Transcode a video using FFmpeg to Meta's recommended spec:
+ * H.264 8-bit (yuv420p for 10-bit HDR / ProRes compatibility), max 1920 long
+ * edge & 1080 short edge (handles both landscape and 4K 9:16 vertical),
+ * 8 Mbps cap, AAC audio, MP4 faststart.
  */
 function transcode(inputPath: string, outputPath: string): Promise<void> {
     return new Promise((resolve, reject) => {
         log('transcode', 'Starting FFmpeg transcode', { inputPath, outputPath });
 
         const args = [
+            // Restrict FFmpeg to local files only — blocks playlist/container SSRF
+            '-protocol_whitelist', 'file,pipe',
             '-i', inputPath,
             '-c:v', 'libx264',
+            '-pix_fmt', 'yuv420p',
             '-preset', 'ultrafast',
             '-crf', '23',
             '-maxrate', '8M',
             '-bufsize', '16M',
-            // Scale down to 1920 max width, keep aspect ratio, ensure even height
-            '-vf', "scale='min(1920,iw)':-2",
+            // Cap long edge at 1920 and short edge at 1080, preserving aspect ratio & even dims
+            '-vf', "scale='if(gt(iw,ih),min(1920,iw),-2)':'if(gt(iw,ih),-2,min(1920,ih))',scale='if(gt(iw,ih),-2,min(1080,iw))':'if(gt(iw,ih),min(1080,ih),-2)'",
             '-c:a', 'aac',
             '-b:a', '128k',
-            // Move moov atom to start for fast streaming
             '-movflags', '+faststart',
-            // Overwrite without asking
             '-y',
             outputPath,
         ];
 
-        const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+        let settled = false;
+        const finish = (err?: Error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (err) reject(err);
+            else resolve();
+        };
+
+        const timer = setTimeout(() => {
+            proc.kill('SIGKILL');
+            finish(new Error('FFmpeg timed out during transcoding'));
+        }, FFMPEG_TIMEOUT_MS);
 
         let stderr = '';
         proc.stderr.on('data', (chunk: Buffer) => {
             stderr += chunk.toString();
+            if (stderr.length > STDERR_MAX_CHARS) {
+                stderr = stderr.slice(-STDERR_MAX_CHARS);
+            }
         });
 
         proc.on('close', (code) => {
             if (code === 0) {
                 const { size } = statSync(outputPath);
                 log('transcode', 'FFmpeg transcode complete', { outputBytes: size });
-                resolve();
+                finish();
             } else {
                 log('transcode', 'FFmpeg failed', { code, stderr: stderr.slice(-500) });
-                reject(new Error(`FFmpeg exited with code ${code}: ${stderr.slice(-200)}`));
+                finish(new Error(`FFmpeg exited with code ${code}: ${stderr.slice(-200)}`));
             }
         });
 
         proc.on('error', (err) => {
-            reject(new Error(`FFmpeg spawn error: ${err.message}`));
+            finish(new Error(`FFmpeg spawn error: ${err.message}`));
         });
     });
 }
 
-
-
 /**
- * Upload a transcoded video file to Meta's advideos endpoint.
- * Uses multipart/form-data with the file as a Blob.
+ * Upload the transcoded file with Meta's resumable (chunked) video upload:
+ * start → transfer each chunk Meta asks for → finish. Only one chunk is in
+ * memory at a time.
  */
 async function uploadToMeta(
     filePath: string,
@@ -138,49 +210,99 @@ async function uploadToMeta(
     adAccountId: string,
     fileName?: string,
 ): Promise<string> {
-    log('upload', 'Starting Meta upload', { adAccountId, fileName });
+    const fileSize = statSync(filePath).size;
+    const uploadName = fileName ? fileName.replace(/\.[^.]+$/, '.mp4') : 'video.mp4';
+    log('upload', 'Starting Meta upload (chunked)', { adAccountId, fileName: uploadName, fileSize });
 
-    const fileBuffer = await readFileAsBuffer(filePath);
-    const blob = new Blob([new Uint8Array(fileBuffer)], { type: 'video/mp4' });
+    type Phase = {
+        upload_session_id?: string;
+        video_id?: string;
+        start_offset?: string;
+        end_offset?: string;
+        success?: boolean;
+        error?: MetaErrorEnvelope;
+    };
 
-    const formData = new FormData();
-    // Output is always MP4 after transcoding
-    const uploadName = fileName
-        ? fileName.replace(/\.[^.]+$/, '.mp4')
-        : 'video.mp4';
-    formData.append('source', blob, uploadName);
-
-    const metaUploadRes = await fetch(
-        `${GRAPH_API_BASE}/${adAccountId}/advideos`,
-        {
+    const call = async (fields: Record<string, string | Blob>): Promise<Phase> => {
+        const form = new FormData();
+        for (const [k, v] of Object.entries(fields)) form.append(k, v);
+        const res = await fetch(`${GRAPH_API_BASE}/${adAccountId}/advideos`, {
             method: 'POST',
             headers: { Authorization: `Bearer ${metaAccessToken}` },
-            body: formData,
-        },
-    );
+            body: form,
+            signal: AbortSignal.timeout(120_000),
+        });
+        const data = (await res.json().catch(() => null)) as Phase | null;
+        if (!res.ok || !data || data.error) {
+            log('upload', 'Meta upload error', { phase: fields.upload_phase, status: res.status, error: data?.error });
+            throw new MetaUploadError(
+                data?.error?.message || `Meta upload failed (${fields.upload_phase}, HTTP ${res.status})`,
+                res.status || 502,
+                data?.error,
+            );
+        }
+        return data;
+    };
 
-    const metaData = await metaUploadRes.json() as { id?: string; error?: { message?: string } };
+    const started = await call({ upload_phase: 'start', file_size: String(fileSize) });
+    const sessionId = started.upload_session_id;
+    const videoId = started.video_id;
+    if (!sessionId || !videoId) throw new Error('Meta did not start an upload session');
 
-    if (!metaUploadRes.ok || metaData.error || !metaData.id) {
-        log('upload', 'Meta upload error', { error: metaData.error });
-        throw new Error(metaData.error?.message || 'Failed to upload video to Meta');
+    const file = await open(filePath, 'r');
+    try {
+        let start = Number(started.start_offset ?? 0);
+        let end = Number(started.end_offset ?? 0);
+        let chunks = 0;
+
+        while (start < end) {
+            chunks++;
+            if (chunks > MAX_UPLOAD_CHUNKS) {
+                throw new Error('Meta video upload exceeded maximum chunk count');
+            }
+            if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end > fileSize) {
+                throw new Error(`Invalid Meta upload offset range: ${start}-${end} (fileSize=${fileSize})`);
+            }
+            const length = end - start;
+            if (length > MAX_CHUNK_BYTES) {
+                throw new Error(`Meta requested chunk larger than safety limit (${length} bytes)`);
+            }
+
+            const chunk = Buffer.allocUnsafe(length);
+            let filled = 0;
+            while (filled < length) {
+                const { bytesRead } = await file.read(chunk, filled, length - filled, start + filled);
+                if (bytesRead <= 0) {
+                    throw new Error(`Unexpected EOF reading transcoded video at offset ${start + filled}`);
+                }
+                filled += bytesRead;
+            }
+
+            const view = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+            const next = await call({
+                upload_phase: 'transfer',
+                upload_session_id: sessionId,
+                start_offset: String(start),
+                video_file_chunk: new Blob([view], { type: 'video/mp4' }),
+            });
+            const nextStart = Number(next.start_offset);
+            const nextEnd = Number(next.end_offset);
+            if (!Number.isFinite(nextStart) || !Number.isFinite(nextEnd)) {
+                throw new Error('Meta returned invalid next upload offsets');
+            }
+            if (nextStart < nextEnd && nextStart <= start) {
+                throw new Error(`Meta upload offset did not advance (${start} -> ${nextStart})`);
+            }
+            start = nextStart;
+            end = nextEnd;
+        }
+    } finally {
+        await file.close();
     }
 
-    log('upload', 'Meta upload success', { videoId: metaData.id });
-    return metaData.id;
-}
-
-/**
- * Read a file into a Buffer. For transcoded files this is fine since
- * they're typically 30-60MB after compression.
- */
-async function readFileAsBuffer(filePath: string): Promise<Buffer> {
-    const chunks: Buffer[] = [];
-    const stream = createReadStream(filePath);
-    for await (const chunk of stream) {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    }
-    return Buffer.concat(chunks);
+    await call({ upload_phase: 'finish', upload_session_id: sessionId, title: uploadName });
+    log('upload', 'Meta upload success', { videoId });
+    return videoId;
 }
 
 /**
@@ -198,9 +320,6 @@ function cleanup(...paths: string[]) {
 
 // ── Auth ─────────────────────────────────────────────────────────────────────
 
-// Constant-time compare of the incoming x-api-key against the shared secret.
-// Returns false for missing/malformed headers and length mismatches without
-// leaking timing about how much of the key matched.
 function isValidApiKey(provided: string | string[] | undefined, expected: string): boolean {
     if (typeof provided !== 'string' || provided.length === 0) return false;
     const a = Buffer.from(provided);
@@ -212,24 +331,11 @@ function isValidApiKey(provided: string | string[] | undefined, expected: string
 // ── Cloud Function Entry Point ───────────────────────────────────────────────
 
 ff.http('transcodeAndUpload', async (req: Request, res: Response) => {
-    // CORS headers for cross-origin requests from the Next.js app
-    res.set('Access-Control-Allow-Origin', '*');
-    res.set('Access-Control-Allow-Methods', 'POST, OPTIONS');
-    res.set('Access-Control-Allow-Headers', 'Content-Type, x-api-key');
-
-    if (req.method === 'OPTIONS') {
-        res.status(204).send('');
-        return;
-    }
-
     if (req.method !== 'POST') {
         res.status(405).json({ error: 'Method not allowed' });
         return;
     }
 
-    // ── API Key Authentication ───────────────────────────────
-    // Fail closed: if no key is configured, refuse every request rather than
-    // running as an open, publicly-invokable Drive→Meta pipe on caller tokens.
     const expectedKey = process.env.TRANSCODE_API_KEY;
     if (!expectedKey) {
         log('auth', 'TRANSCODE_API_KEY is not set — refusing request');
@@ -241,19 +347,22 @@ ff.http('transcodeAndUpload', async (req: Request, res: Response) => {
         return;
     }
 
-    const {
-        googleAccessToken,
-        metaAccessToken,
-        adAccountId,
-        driveFileId,
-        fileName,
-    } = (req.body ?? {}) as TranscodeRequest; // Express 5 leaves body undefined when empty
+    const rawBody = (req.body && typeof req.body === 'object' ? req.body : {}) as Partial<TranscodeRequest>;
+    const googleAccessToken = typeof rawBody.googleAccessToken === 'string' ? rawBody.googleAccessToken : '';
+    const metaAccessToken = typeof rawBody.metaAccessToken === 'string' ? rawBody.metaAccessToken : '';
+    const adAccountId = typeof rawBody.adAccountId === 'string' ? rawBody.adAccountId : '';
+    const driveFileId = typeof rawBody.driveFileId === 'string' ? rawBody.driveFileId : '';
+    const fileName = typeof rawBody.fileName === 'string' ? rawBody.fileName : undefined;
 
-    // Validate required fields
     if (!googleAccessToken || !metaAccessToken || !adAccountId || !driveFileId) {
         res.status(400).json({
             error: 'Missing required fields: googleAccessToken, metaAccessToken, adAccountId, driveFileId',
         });
+        return;
+    }
+
+    if (!/^(act_)?\d{1,30}$/.test(adAccountId) || !/^[A-Za-z0-9_-]{1,200}$/.test(driveFileId)) {
+        res.status(400).json({ error: 'Invalid adAccountId or driveFileId' });
         return;
     }
 
@@ -270,8 +379,11 @@ ff.http('transcodeAndUpload', async (req: Request, res: Response) => {
         // 2. Transcode with FFmpeg
         await transcode(inputPath, outputPath);
 
+        // Free RAM-backed /tmp immediately before uploading to Meta
+        cleanup(inputPath);
+
         const transcodedSize = statSync(outputPath).size;
-        const ratio = ((1 - transcodedSize / originalSize) * 100).toFixed(1);
+        const ratio = originalSize > 0 ? ((1 - transcodedSize / originalSize) * 100).toFixed(1) : '0.0';
         log('stats', `Compression: ${ratio}% reduction`, {
             originalSize,
             transcodedSize,
@@ -294,26 +406,25 @@ ff.http('transcodeAndUpload', async (req: Request, res: Response) => {
 
     } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        log('error', `Job ${jobId}: failed`, { error: message });
+        const metaErr = error instanceof MetaUploadError ? error : null;
+        log('error', `Job ${jobId}: failed`, { error: message, errorCode: metaErr?.code, details: metaErr?.details });
 
         const response: TranscodeResponse = {
             success: false,
             error: message,
+            ...(metaErr?.code !== undefined && { errorCode: metaErr.code }),
+            ...(metaErr?.details && { details: metaErr.details }),
         };
 
-        res.status(500).json(response);
+        res.status(metaErr?.httpStatus ?? 500).json(response);
 
     } finally {
-        // Always clean up temp files
         cleanup(inputPath, outputPath);
     }
 });
 
 /**
- * Extract file extension from a filename, defaulting to .mp4. The result is
- * used in a temp file path, so only a short alphanumeric extension is accepted —
- * anything else (e.g. "a./../../x") falls back to .mp4 rather than letting a
- * caller-supplied name steer the path outside tmpdir.
+ * Extract file extension from a filename, defaulting to .mp4.
  */
 function getExtension(fileName?: string): string {
     const ext = fileName?.split('.').pop()?.toLowerCase();

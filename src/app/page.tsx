@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useCallback, useRef } from 'react';
+import React, { useState, useCallback, useEffect, useLayoutEffect, useRef } from 'react';
 import { Campaign, AdRow } from '@/types';
 import { useAuth } from '@/components/AuthContext';
 import { useCampaigns, useGlobalSettings } from '@/hooks';
@@ -34,84 +34,157 @@ export default function Home() {
   } = useCampaigns();
 
   // Global settings (shared across all campaigns)
-  const { settings: globalSettings, update: updateGlobalSettings, loading: settingsLoading } = useGlobalSettings();
+  const { settings: globalSettings, update: updateGlobalSettings, reload: reloadGlobalSettings, loading: settingsLoading } = useGlobalSettings();
 
   const [mode, setMode] = useState<'build' | 'review'>('build');
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
-  // Track pending updates for undo/redo (local session only)
+  // Local optimistic campaign state + campaign-bound debounced save refs
   const [localCampaignState, setLocalCampaignState] = useState<Campaign | null>(null);
+  const [hasPendingEdits, setHasPendingEdits] = useState(false);
+  const localCampaignRef = useRef<Campaign | null>(null);
   const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const pendingCampaignIdRef = useRef<string | null>(null);
   const pendingUpdatesRef = useRef<Partial<Campaign>>({});
+  const hasPendingEditsRef = useRef(false);
 
-  // Sync local state when the campaign changes or data refreshes
-  // (state adjustment during render instead of an effect, avoiding a
-  // double render — see react.dev "adjusting state when a prop changes")
+  // Sync local state when switching campaigns, or when the active campaign
+  // refreshes from Firestore with no unsaved local edits waiting in the debounce.
   const currentCampaign = activeCampaign ?? null;
   const [prevActiveCampaign, setPrevActiveCampaign] = useState<Campaign | null>(null);
   if (currentCampaign !== prevActiveCampaign) {
+    const switchedCampaign = currentCampaign?.id !== prevActiveCampaign?.id;
     setPrevActiveCampaign(currentCampaign);
-    setLocalCampaignState(currentCampaign);
+    if (switchedCampaign || !hasPendingEdits) {
+      setLocalCampaignState(currentCampaign);
+    }
   }
+  useLayoutEffect(() => {
+    localCampaignRef.current = localCampaignState;
+  }, [localCampaignState]);
 
-  // Resolve permanent thumbnail URLs for row assets loaded from Firestore
-  // This patches assets saved before the thumbnail cache existed
-  useThumbnailResolver(localCampaignState, (updates) => {
-    setLocalCampaignState(prev => prev ? { ...prev, ...updates } : prev);
-    updateCampaign(updates);
-  });
+  // Save edits still waiting on the debounce right now and await the write.
+  const flushPendingSave = useCallback(async () => {
+    if (saveTimeoutRef.current) {
+      clearTimeout(saveTimeoutRef.current);
+      saveTimeoutRef.current = null;
+    }
+    const targetId = pendingCampaignIdRef.current;
+    const pending = pendingUpdatesRef.current;
+    pendingCampaignIdRef.current = null;
+    pendingUpdatesRef.current = {};
+    hasPendingEditsRef.current = false;
+    setHasPendingEdits(false);
+    if (targetId && Object.keys(pending).length > 0) {
+      await updateCampaign(pending, targetId);
+    }
+  }, [updateCampaign]);
 
-  // Debounced save to Firestore with update coalescing
-  const debouncedSave = useCallback((updates: Partial<Campaign>) => {
-    // Coalesce updates - merge new updates with any pending ones
+  // Debounced save to Firestore bound to a specific campaign ID.
+  const debouncedSave = useCallback((campaignId: string, updates: Partial<Campaign>) => {
+    // If a different campaign still had a pending batch, flush it to its own id first.
+    if (pendingCampaignIdRef.current && pendingCampaignIdRef.current !== campaignId) {
+      void flushPendingSave();
+    }
+    pendingCampaignIdRef.current = campaignId;
     pendingUpdatesRef.current = { ...pendingUpdatesRef.current, ...updates };
+    hasPendingEditsRef.current = true;
+    setHasPendingEdits(true);
 
     if (saveTimeoutRef.current) {
       clearTimeout(saveTimeoutRef.current);
     }
     saveTimeoutRef.current = setTimeout(() => {
-      // Save all coalesced updates at once
-      updateCampaign(pendingUpdatesRef.current);
-      pendingUpdatesRef.current = {}; // Clear pending updates after save
-    }, 3000); // 3s debounce — allows heavy edit bursts to coalesce into one write
-  }, [updateCampaign]);
+      saveTimeoutRef.current = null;
+      const targetId = pendingCampaignIdRef.current;
+      const pending = pendingUpdatesRef.current;
+      pendingCampaignIdRef.current = null;
+      pendingUpdatesRef.current = {};
+      hasPendingEditsRef.current = false;
+      setHasPendingEdits(false);
+      if (targetId && Object.keys(pending).length > 0) {
+        void updateCampaign(pending, targetId);
+      }
+    }, 3000);
+  }, [updateCampaign, flushPendingSave]);
 
-  // Handle campaign updates with local state + debounced save
-  const handleUpdateCampaign = useCallback((updates: Partial<Campaign>) => {
-    // Update local state immediately for responsive UI
-    // Use functional updater so rapid synchronous calls chain correctly
-    // (e.g., accepting 3 items in a forEach won't overwrite each other)
-    setLocalCampaignState(prev => {
-      if (!prev) return prev;
-      return { ...prev, ...updates, updatedAt: new Date() };
+  // Resolve permanent thumbnail URLs for row assets loaded from Firestore.
+  // Patches only the resolved URLs onto the latest rows for that exact campaignId.
+  const handleThumbnailsResolved = useCallback((campaignId: string, urlByDriveFileId: Record<string, string>) => {
+    if (isLocked && campaignId === activeCampaignId) return;
+    const current = localCampaignRef.current;
+    if (!current || current.id !== campaignId) return;
+    let changed = false;
+    const patchedRows = current.rows.map(row => {
+      if (!row.assets?.length) return row;
+      let rowChanged = false;
+      const assets = row.assets.map(asset => {
+        if (asset.permanentThumbnailUrl || !asset.driveFileId) return asset;
+        const resolved = urlByDriveFileId[asset.driveFileId];
+        if (!resolved) return asset;
+        rowChanged = true;
+        changed = true;
+        return { ...asset, permanentThumbnailUrl: resolved };
+      });
+      return rowChanged ? { ...row, assets } : row;
     });
+    if (!changed) return;
+    const next = { ...current, rows: patchedRows };
+    localCampaignRef.current = next;
+    setLocalCampaignState(next);
+    void updateCampaign({ rows: patchedRows }, campaignId);
+  }, [activeCampaignId, isLocked, updateCampaign]);
 
-    // Debounce save to Firestore (with coalescing)
-    debouncedSave(updates);
-  }, [debouncedSave]);
+  useThumbnailResolver(localCampaignState, handleThumbnailsResolved);
+
+  // Handle campaign updates bound to a specific campaign ID (prevents late async
+  // callbacks from an unmounted campaign tab from overwriting another campaign).
+  const handleUpdateCampaignFor = useCallback((campaignId: string, updates: Partial<Campaign>) => {
+    if (isLocked && campaignId === activeCampaignId) {
+      void updateCampaign(updates, campaignId); // triggers the lock error banner
+      return;
+    }
+    const current = localCampaignRef.current;
+    if (current && current.id === campaignId) {
+      const next = { ...current, ...updates, updatedAt: new Date() };
+      localCampaignRef.current = next;
+      setLocalCampaignState(next);
+    }
+    debouncedSave(campaignId, updates);
+  }, [activeCampaignId, isLocked, debouncedSave, updateCampaign]);
+
+  // Closing or reloading the tab inside the 3 s window would drop the last
+  // edits: flush them now and let the browser ask "Leave site?".
+  useEffect(() => {
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (!hasPendingEditsRef.current) return;
+      void flushPendingSave();
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [flushPendingSave]);
 
   const handleSelectCampaign = useCallback(async (id: string) => {
-    // Cancel any in-flight debounced save for the OLD campaign
-    if (saveTimeoutRef.current) {
-      clearTimeout(saveTimeoutRef.current);
-      saveTimeoutRef.current = null;
-    }
-    // Flush any pending updates to the old campaign before switching
-    if (pendingUpdatesRef.current && Object.keys(pendingUpdatesRef.current).length > 0) {
-      updateCampaign(pendingUpdatesRef.current);
-    }
-    pendingUpdatesRef.current = {};
-
+    await flushPendingSave();
     await selectCampaign(id);
-  }, [selectCampaign, updateCampaign]);
+  }, [selectCampaign, flushPendingSave]);
 
   const handleAddCampaign = useCallback(async () => {
+    await flushPendingSave();
     await addCampaign();
-  }, [addCampaign]);
+  }, [addCampaign, flushPendingSave]);
 
   const handleCloseCampaign = useCallback(async (id: string) => {
+    await flushPendingSave();
     await closeCampaign(id);
-  }, [closeCampaign]);
+  }, [closeCampaign, flushPendingSave]);
+
+  const handleArchiveCampaign = useCallback(async (id: string) => {
+    await flushPendingSave();
+    await archiveCampaign(id);
+  }, [archiveCampaign, flushPendingSave]);
 
   const handleRenameCampaign = useCallback(async (id: string, newName: string) => {
     await renameCampaign(id, newName);
@@ -119,26 +192,51 @@ export default function Home() {
 
   const handleOpenSettings = useCallback(() => {
     setIsSettingsOpen(true);
-  }, []);
+    reloadGlobalSettings();
+  }, [reloadGlobalSettings]);
 
-  // Handle row updates for review mode (status, comments)
-  // Uses functional state update to handle rapid consecutive calls correctly
+  // Handle row updates for review mode (status, comments) — computes next rows
+  // outside setState so React StrictMode never double-fires debouncedSave.
   const handleUpdateRow = useCallback((rowId: string, updates: Partial<AdRow>) => {
-    setLocalCampaignState(prevState => {
-      if (!prevState) return prevState;
+    const current = localCampaignRef.current;
+    if (!current) return;
+    if (isLocked && current.id === activeCampaignId) {
+      void updateCampaign({ rows: current.rows }, current.id);
+      return;
+    }
+    const updatedRows = current.rows.map(row =>
+      row.id === rowId ? { ...row, ...updates } : row
+    );
+    const next = { ...current, rows: updatedRows, updatedAt: new Date() };
+    localCampaignRef.current = next;
+    setLocalCampaignState(next);
+    debouncedSave(current.id, { rows: updatedRows });
+  }, [activeCampaignId, isLocked, debouncedSave, updateCampaign]);
 
-      const updatedRows = prevState.rows.map(row =>
-        row.id === rowId ? { ...row, ...updates } : row
-      );
+  // Several rows at once (publish results). `saveNow` writes straight away
+  // instead of waiting out the 3 s debounce.
+  const handleUpdateRows = useCallback((updatesById: Record<string, Partial<AdRow>>, opts?: { saveNow?: boolean }) => {
+    const current = localCampaignRef.current;
+    if (!current) return;
+    const updatedRows = current.rows.map(row =>
+      updatesById[row.id] ? { ...row, ...updatesById[row.id] } : row
+    );
+    const next = { ...current, rows: updatedRows, updatedAt: new Date() };
+    localCampaignRef.current = next;
+    setLocalCampaignState(next);
+    debouncedSave(current.id, { rows: updatedRows });
+    if (opts?.saveNow) {
+      void flushPendingSave();
+    }
+  }, [debouncedSave, flushPendingSave]);
 
-      const newState = { ...prevState, rows: updatedRows, updatedAt: new Date() };
-
-      // Debounce save to Firestore
-      debouncedSave({ rows: updatedRows });
-
-      return newState;
-    });
-  }, [debouncedSave]);
+  // Use local state for display (more responsive), fall back to Firestore state
+  const displayCampaign = localCampaignState || activeCampaign;
+  const displayCampaignId = displayCampaign?.id ?? null;
+  const handleUpdateDisplayCampaign = useCallback((updates: Partial<Campaign>) => {
+    if (!displayCampaignId) return;
+    handleUpdateCampaignFor(displayCampaignId, updates);
+  }, [displayCampaignId, handleUpdateCampaignFor]);
 
   // Show sign-in screen if not authenticated
   if (authLoading || settingsLoading) {
@@ -183,8 +281,10 @@ export default function Home() {
     );
   }
 
-  // Use local state for display (more responsive), fall back to Firestore state
-  const displayCampaign = localCampaignState || activeCampaign;
+  // For the copywriter's "Copy from campaign"
+  const otherCampaigns = campaigns
+    .filter(c => c.id !== displayCampaign?.id)
+    .map(c => ({ id: c.id, name: c.name, brief: c.brief }));
 
   return (
     <div className="flex flex-col h-screen bg-background">
@@ -203,8 +303,6 @@ export default function Home() {
         </div>
       )}
 
-      {/* Saving indicator is now integrated into CampaignTabs header */}
-
       {/* Campaign Tabs Header */}
       <CampaignTabs
         campaigns={campaigns}
@@ -212,18 +310,17 @@ export default function Home() {
         onSelectCampaign={handleSelectCampaign}
         onAddCampaign={handleAddCampaign}
         onCloseCampaign={handleCloseCampaign}
-        onArchiveCampaign={archiveCampaign}
+        onArchiveCampaign={handleArchiveCampaign}
         onRenameCampaign={handleRenameCampaign}
         onReorderCampaigns={reorderCampaigns}
         mode={mode}
         onToggleMode={() => setMode(mode === 'build' ? 'review' : 'build')}
         onOpenSettings={handleOpenSettings}
         saving={saving}
-      // TODO: Re-add undo/redo with local state tracking if needed
       />
 
-      {/* Main Content */}
-      <main className={`flex-1 ${mode === 'review' ? 'overflow-auto' : 'overflow-hidden'}`}>
+      {/* Main Content — flex column so both Build and Review fill the viewport cleanly */}
+      <main className="flex-1 flex flex-col overflow-hidden min-h-0">
         {campaigns.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-full gap-4">
             <p className="text-foreground-muted">No campaigns yet</p>
@@ -238,16 +335,18 @@ export default function Home() {
           <BuildMode
             key={displayCampaign.id}
             campaign={displayCampaign}
-            onUpdateCampaign={handleUpdateCampaign}
+            onUpdateCampaign={handleUpdateDisplayCampaign}
             globalSettings={globalSettings}
-            onUpdateGlobalSettings={updateGlobalSettings}
+            otherCampaigns={otherCampaigns}
           />
         ) : mode === 'review' && displayCampaign ? (
           <ReviewMode
             key={displayCampaign.id}
             campaign={displayCampaign}
             onUpdateRow={handleUpdateRow}
+            onUpdateRows={handleUpdateRows}
             globalSettings={globalSettings}
+            shortcutsDisabled={isSettingsOpen}
           />
         ) : (
           <div className="flex items-center justify-center h-full text-foreground-muted">

@@ -133,6 +133,8 @@ export interface TopPerformersOptions {
     endDate?: string;              // YYYY-MM-DD format
     limit?: number;
     sortBy?: 'spend' | 'impressions' | 'clicks' | 'ctr';
+    /** Only ads whose ad or campaign name contains this; Meta does the matching. */
+    productFilter?: string;
 }
 
 /**
@@ -179,20 +181,4 @@ export interface MetaTokenResponse {
     access_token: string;
     token_type: string;
     expires_in?: number;           // Seconds until expiration
-}
-
-/**
- * Debug token response from Meta
- */
-export interface MetaTokenDebugInfo {
-    data: {
-        app_id: string;
-        type: string;
-        application: string;
-        data_access_expires_at: number;
-        expires_at: number;
-        is_valid: boolean;
-        scopes: string[];
-        user_id: string;
-    };
 }

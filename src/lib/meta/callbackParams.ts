@@ -1,20 +1,16 @@
 'use client';
 
-import { MetaConnection } from './types';
-
 /**
  * Shared consumer for the Meta OAuth callback redirect.
  *
- * The callback route redirects to `/?meta_connected=true#meta_data=<json>`
- * (or `/?meta_error=<msg>`). The token payload travels in the URL fragment so
- * it never reaches server logs or Referer headers. This helper parses both,
- * scrubs the URL, and memoizes the result so the multiple components that
- * watch for the callback (useMetaConnection, MetaConnect, ConnectionsSettings)
- * all see the same data instead of each re-parsing the URL.
+ * The callback route writes the token to `serverSecrets/{uid}` and the
+ * non-secret connection metadata to `users/{uid}/integrations/meta` directly
+ * on the server, then redirects to `/?meta_connected=true` (or `/?meta_error=<msg>`).
+ * This helper parses the query param, scrubs the URL, and memoizes the result.
  */
 
 export interface MetaCallbackResult {
-    connection?: MetaConnection;
+    connected?: boolean;
     error?: string;
 }
 
@@ -30,11 +26,7 @@ export function consumeMetaCallback(): MetaCallbackResult | null {
 
     if (!metaConnected && !metaError) return null;
 
-    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-    const metaData = hashParams.get('meta_data'); // URLSearchParams already URL-decodes
-
-    // Scrub query and fragment so the payload doesn't linger in the URL bar
-    // or session history
+    // Scrub query (and any stray hash) so status flags don't linger in history
     window.history.replaceState({}, '', window.location.pathname);
 
     if (metaError) {
@@ -42,15 +34,8 @@ export function consumeMetaCallback(): MetaCallbackResult | null {
         return consumed;
     }
 
-    if (metaConnected && metaData) {
-        try {
-            const connection = JSON.parse(metaData) as MetaConnection;
-            connection.tokenExpiresAt = new Date(connection.tokenExpiresAt);
-            connection.connectedAt = new Date(connection.connectedAt);
-            consumed = { connection };
-        } catch {
-            consumed = { error: 'Failed to parse connection data' };
-        }
+    if (metaConnected) {
+        consumed = { connected: true };
         return consumed;
     }
 

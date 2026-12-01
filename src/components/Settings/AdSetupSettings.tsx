@@ -46,6 +46,12 @@ function CollapsibleSection({ title, icon, isOpen, onToggle, children }: Section
 
 export function AdSetupSettings({ settings, onChange }: AdSetupSettingsProps) {
     const [openSection, setOpenSection] = useState<'adtypes' | 'audience' | 'naming' | 'campaignNaming' | 'urlparams' | null>(null);
+    const [ageDraft, setAgeDraft] = useState<string>(String(settings.defaultAgeMin ?? 18));
+    const [seenAgeMin, setSeenAgeMin] = useState(settings.defaultAgeMin);
+    if (settings.defaultAgeMin !== seenAgeMin) {
+        setSeenAgeMin(settings.defaultAgeMin);
+        setAgeDraft(String(settings.defaultAgeMin ?? 18));
+    }
 
     const toggleSection = (section: 'adtypes' | 'audience' | 'naming' | 'campaignNaming' | 'urlparams') => {
         setOpenSection(openSection === section ? null : section);
@@ -56,7 +62,7 @@ export function AdSetupSettings({ settings, onChange }: AdSetupSettingsProps) {
             <div>
                 <h2 className="text-lg font-semibold text-foreground mb-1">Ad Setup</h2>
                 <p className="text-sm text-foreground-muted">
-                    Configure ad types, naming conventions, and tracking for your campaigns
+                    Ad types, names, audience and tracking for every campaign
                 </p>
             </div>
 
@@ -80,8 +86,7 @@ export function AdSetupSettings({ settings, onChange }: AdSetupSettingsProps) {
                 >
                     <div className="space-y-4">
                         <p className="text-sm text-foreground-muted">
-                            Defaults applied to the audience of every ad set you publish.
-                            You can still adjust targeting per campaign in Ads Manager afterward.
+                            Applies to every ad set you publish.
                         </p>
 
                         <div>
@@ -92,21 +97,23 @@ export function AdSetupSettings({ settings, onChange }: AdSetupSettingsProps) {
                                 type="number"
                                 min={13}
                                 max={65}
-                                value={settings.defaultAgeMin ?? 21}
+                                value={ageDraft}
                                 onChange={(e) => {
-                                    const n = parseInt(e.target.value, 10);
-                                    onChange({ defaultAgeMin: Number.isFinite(n) ? n : undefined });
+                                    const raw = e.target.value;
+                                    setAgeDraft(raw);
+                                    const n = parseInt(raw, 10);
+                                    if (Number.isFinite(n)) onChange({ defaultAgeMin: n });
                                 }}
-                                onBlur={(e) => {
-                                    const n = parseInt(e.target.value, 10);
-                                    if (Number.isFinite(n)) onChange({ defaultAgeMin: Math.min(65, Math.max(13, n)) });
+                                onBlur={() => {
+                                    const n = parseInt(ageDraft, 10);
+                                    const clamped = Number.isFinite(n) ? Math.min(65, Math.max(13, n)) : 18;
+                                    setAgeDraft(String(clamped));
+                                    onChange({ defaultAgeMin: clamped });
                                 }}
                                 className="w-28 px-3 py-2 rounded-lg bg-background-tertiary border border-border focus:border-cyan-500 focus:outline-none text-foreground text-sm"
                             />
                             <p className="mt-2 text-xs text-foreground-muted">
-                                Applied to every published ad set (Meta allows 13–65). Automatically
-                                omitted for Special Ad Categories, which forbid age targeting.
-                                Regulated verticals such as alcohol use <strong>21</strong>.
+                                13–65. Skipped for Special Ad Categories. Raise for age-restricted products.
                             </p>
                         </div>
                     </div>
@@ -141,8 +148,7 @@ export function AdSetupSettings({ settings, onChange }: AdSetupSettingsProps) {
                 >
                     <div className="space-y-4">
                         <p className="text-sm text-foreground-muted">
-                            Add tracking parameters that will be appended to all destination URLs during publishing.
-                            Meta supports dynamic parameters like <code className="px-1 py-0.5 rounded bg-background-tertiary text-cyan-400">{'{{campaign.name}}'}</code> and <code className="px-1 py-0.5 rounded bg-background-tertiary text-cyan-400">{'{{ad.name}}'}</code>.
+                            Added to every destination URL at publish. Meta fills in <code className="px-1 py-0.5 rounded bg-background-tertiary text-cyan-400">{'{{campaign.name}}'}</code> and <code className="px-1 py-0.5 rounded bg-background-tertiary text-cyan-400">{'{{ad.name}}'}</code>.
                         </p>
 
                         <div>

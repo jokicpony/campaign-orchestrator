@@ -1,15 +1,16 @@
 rules_version = '2';
 
 // Deploy via Firebase console (Firestore → Rules) or:
-//   firebase deploy --only firestore:rules
+//   npx firebase-tools deploy --only firestore:rules --project <project-id>
 //
 // Data model this protects:
 //   users/{uid}                      — profile
 //   users/{uid}/integrations/meta    — Meta connection METADATA (no token)
-//   users/{uid}/settings/global      — per-user settings (may hold AI keys)
+//   users/{uid}/settings/global      — unused (all settings are team-wide)
 //   campaigns/{campaignId}           — shared team workspace
 //   settings/global                  — shared org-wide settings
 //   serverSecrets/{uid}              — Meta access token, backend-only (denied below)
+//   aiUsage/{day_model}              — AI usage totals, backend-only (catch-all deny)
 //
 // Keep the team allowlist below in sync with the AUTHORIZED_EMAILS /
 // AUTHORIZED_EMAIL_DOMAINS env vars used by the API routes.
@@ -21,21 +22,22 @@ service cloud.firestore {
     // This is the ONE place to edit per deployment. Keep it in sync with the
     // AUTHORIZED_EMAILS / AUTHORIZED_EMAIL_DOMAINS env vars (rules can't read
     // env, so the allowlist is duplicated here by necessity). Firestore rules
-    // must be redeployed to take effect: firebase deploy --only firestore:rules
+    // must be redeployed to take effect:
+    //   npx firebase-tools deploy --only firestore:rules --project <project-id>
     function isTeamMember() {
       return request.auth != null
         && request.auth.token.email_verified == true
         // EDIT FOR YOUR TEAM: replace with your domain and/or individual emails.
-        && (request.auth.token.email.matches('.*@your-company[.]com$')
-            || request.auth.token.email == 'teammate@example.com');
+        && (request.auth.token.email.lower().matches('^[^@]+@your-company[.]com$')
+            || request.auth.token.email.lower() == 'teammate@example.com');
     }
 
     function isOwner(uid) {
       return isTeamMember() && request.auth.uid == uid;
     }
 
-    // Per-user data: profile, integrations (Meta token!), personal settings.
-    // Owner-only — teammates must not be able to read each other's tokens.
+    // Per-user data: profile and Meta connection metadata.
+    // Owner-only — teammates must not read each other's data.
     match /users/{uid} {
       allow read, write: if isOwner(uid);
 
@@ -45,12 +47,12 @@ service cloud.firestore {
     }
 
     // Shared campaign workspace — any team member can read and edit.
-    // Concurrent-edit protection is handled in-app via lock fields.
+    // Concurrent-edit protection is handled in-app via atomic lock transactions.
     match /campaigns/{campaignId} {
       allow read, write: if isTeamMember();
     }
 
-    // Org-wide settings (brand voice, naming templates, default ad account).
+    // Org-wide settings (brand voice, copywriter model, naming templates, default ad account).
     match /settings/global {
       allow read, write: if isTeamMember();
     }
@@ -62,7 +64,7 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // Everything else is denied.
+    // Everything else (including aiUsage) is denied to clients.
     match /{document=**} {
       allow read, write: if false;
     }

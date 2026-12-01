@@ -1,11 +1,14 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Archive, RotateCcw, Trash2, AlertTriangle } from 'lucide-react';
 import { Campaign } from '@/types';
+import { daysUntilDeletion, deletionLabel } from '@/lib/campaignRetention';
 
 interface ArchivedCampaignsProps {
     archivedCampaigns: Campaign[];
+    autoDelete: boolean;
+    onAutoDeleteChange: (on: boolean) => void;
     onRestore: (id: string) => Promise<void>;
     onDelete: (id: string) => Promise<void>;
     saving?: boolean;
@@ -13,11 +16,26 @@ interface ArchivedCampaignsProps {
 
 export function ArchivedCampaigns({
     archivedCampaigns,
+    autoDelete,
+    onAutoDeleteChange,
     onRestore,
     onDelete,
     saving = false
 }: ArchivedCampaignsProps) {
     const [pendingDelete, setPendingDelete] = useState<Campaign | null>(null);
+    const [now] = useState(() => new Date());
+
+    // Escape cancels the delete question first, before it can close Settings.
+    useEffect(() => {
+        if (!pendingDelete) return;
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (e.key !== 'Escape') return;
+            e.preventDefault();
+            setPendingDelete(null);
+        };
+        window.addEventListener('keydown', onKeyDown, true);
+        return () => window.removeEventListener('keydown', onKeyDown, true);
+    }, [pendingDelete]);
 
     // Calculate published count for a campaign
     const getPublishedCount = (campaign: Campaign) => {
@@ -40,9 +58,26 @@ export function ArchivedCampaigns({
             <div>
                 <h3 className="text-lg font-semibold text-foreground mb-1">Archived Campaigns</h3>
                 <p className="text-sm text-foreground-muted">
-                    Campaigns you&apos;ve archived are stored here. Restore them to bring them back to your workspace, or delete them permanently.
+                    Restore a campaign to bring back its tab, or delete it for good.
                 </p>
             </div>
+
+            <label className="flex items-start gap-3 p-4 rounded-xl bg-background-secondary border border-border cursor-pointer">
+                <input
+                    type="checkbox"
+                    checked={autoDelete}
+                    onChange={e => onAutoDeleteChange(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 accent-[var(--accent-primary)]"
+                />
+                <span>
+                    <span className="block text-sm font-medium text-foreground">Delete campaigns no one has opened in 6 months</span>
+                    <span className="block text-sm text-foreground-muted mt-0.5">
+                        {autoDelete
+                            ? 'Each shows "Deletes in N days" for 14 days first. Opening it keeps it.'
+                            : 'Off: old campaigns are only tagged, never deleted.'}
+                    </span>
+                </span>
+            </label>
 
             {archivedCampaigns.length === 0 ? (
                 <div className="flex flex-col items-center justify-center py-12 text-center">
@@ -50,9 +85,6 @@ export function ArchivedCampaigns({
                         <Archive className="w-8 h-8 text-foreground-muted" />
                     </div>
                     <p className="text-foreground-muted font-medium">No archived campaigns</p>
-                    <p className="text-sm text-foreground-subtle mt-1">
-                        Archived campaigns will appear here
-                    </p>
                 </div>
             ) : (
                 <div className="space-y-3">
@@ -76,6 +108,17 @@ export function ArchivedCampaigns({
                                         <span>{campaign.rows.length} ads</span>
                                         <span className="text-foreground-subtle">•</span>
                                         <span>{getPublishedCount(campaign)} published</span>
+                                        {(() => {
+                                            const days = daysUntilDeletion(campaign, now);
+                                            return days !== null && (
+                                                <span
+                                                    className="px-1.5 py-0.5 rounded text-xs font-medium bg-amber-500/15 text-amber-400"
+                                                    title="No one has touched this in 6 months. Restore it to keep it."
+                                                >
+                                                    {deletionLabel(days)}
+                                                </span>
+                                            );
+                                        })()}
                                     </div>
                                 </div>
 

@@ -10,13 +10,17 @@ import {
 } from 'firebase/auth';
 import { auth } from '@/lib/firebase/config';
 import { initializeUserDocument } from '@/lib/firebase/firestore';
+import { authedFetch } from '@/lib/api/authedFetch';
 
 interface AuthContextType {
     user: User | null;
     loading: boolean;
     driveAccessToken: string | null;
+    /** When the Drive token stops working (ms since epoch), or null with no token. */
+    driveTokenExpiresAt: number | null;
     signInWithGoogle: () => Promise<void>;
-    reconnectDrive: () => Promise<void>;
+    /** Opens the Google popup again; resolves with the new Drive token (null if none came back). */
+    reconnectDrive: () => Promise<string | null>;
     logout: () => Promise<void>;
 }
 
@@ -34,16 +38,15 @@ interface AuthProviderProps {
 const DRIVE_TOKEN_KEY = 'mco.driveToken';
 const DRIVE_TOKEN_TTL_MS = 55 * 60 * 1000; // Google issues 60-min tokens; refresh 5 min early
 
-function persistDriveToken(token: string) {
+function persistDriveToken(token: string): number {
+    const expiresAt = Date.now() + DRIVE_TOKEN_TTL_MS;
     try {
-        localStorage.setItem(DRIVE_TOKEN_KEY, JSON.stringify({
-            token,
-            expiresAt: Date.now() + DRIVE_TOKEN_TTL_MS,
-        }));
+        localStorage.setItem(DRIVE_TOKEN_KEY, JSON.stringify({ token, expiresAt }));
     } catch { /* storage unavailable (private mode) — degrade to in-memory */ }
+    return expiresAt;
 }
 
-function loadPersistedDriveToken(): string | null {
+function loadPersistedDriveToken(): { token: string; expiresAt: number } | null {
     try {
         const raw = localStorage.getItem(DRIVE_TOKEN_KEY);
         if (!raw) return null;
@@ -52,7 +55,7 @@ function loadPersistedDriveToken(): string | null {
             localStorage.removeItem(DRIVE_TOKEN_KEY);
             return null;
         }
-        return token;
+        return { token, expiresAt };
     } catch {
         return null;
     }
@@ -70,13 +73,16 @@ function clearPersistedDriveToken() {
 const DRIVE_PROXY_COOKIE = 'mco_drive_token';
 const DRIVE_PROXY_PATH = '/api/video-proxy';
 
-function syncDriveProxyCookie(token: string | null) {
+function syncDriveProxyCookie(token: string | null, expiresAt: number | null) {
     try {
+        const secure = window.location.protocol === 'https:' ? '; Secure' : '';
         if (token) {
-            const secure = window.location.protocol === 'https:' ? '; Secure' : '';
-            document.cookie = `${DRIVE_PROXY_COOKIE}=${encodeURIComponent(token)}; path=${DRIVE_PROXY_PATH}; max-age=3300; SameSite=Strict${secure}`;
+            const remainingSec = expiresAt
+                ? Math.max(1, Math.floor((expiresAt - Date.now()) / 1000))
+                : 3300;
+            document.cookie = `${DRIVE_PROXY_COOKIE}=${encodeURIComponent(token)}; path=${DRIVE_PROXY_PATH}; max-age=${remainingSec}; SameSite=Strict${secure}`;
         } else {
-            document.cookie = `${DRIVE_PROXY_COOKIE}=; path=${DRIVE_PROXY_PATH}; max-age=0; SameSite=Strict`;
+            document.cookie = `${DRIVE_PROXY_COOKIE}=; path=${DRIVE_PROXY_PATH}; max-age=0; SameSite=Strict${secure}`;
         }
     } catch { /* ignore */ }
 }
@@ -85,16 +91,25 @@ export function AuthProvider({ children }: AuthProviderProps) {
     const [user, setUser] = useState<User | null>(null);
     const [loading, setLoading] = useState(true);
     const [driveAccessToken, setDriveAccessToken] = useState<string | null>(null);
+    const [driveTokenExpiresAt, setDriveTokenExpiresAt] = useState<number | null>(null);
 
     useEffect(() => {
         const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
             setUser(firebaseUser);
-            // Restore a still-valid Drive token across page reloads
+            // Restore a still-valid Drive token across page reloads; clear it
+            // if auth was signed out or revoked remotely.
             if (firebaseUser) {
                 const persisted = loadPersistedDriveToken();
                 if (persisted) {
-                    setDriveAccessToken(current => current ?? persisted);
+                    setDriveAccessToken(current => current ?? persisted.token);
+                    setDriveTokenExpiresAt(current => current ?? persisted.expiresAt);
                 }
+            } else {
+                setDriveAccessToken(null);
+                setDriveTokenExpiresAt(null);
+                clearPersistedDriveToken();
+                syncDriveProxyCookie(null, null);
+                fetch('/api/video-proxy/session', { method: 'DELETE' }).catch(() => {});
             }
             setLoading(false);
         });
@@ -102,10 +117,13 @@ export function AuthProvider({ children }: AuthProviderProps) {
         return () => unsubscribe();
     }, []);
 
-    // Keep the video-proxy cookie in lockstep with the token
+    // Keep the video-proxy Drive cookie and team-auth session cookie in lockstep.
     useEffect(() => {
-        syncDriveProxyCookie(driveAccessToken);
-    }, [driveAccessToken]);
+        syncDriveProxyCookie(driveAccessToken, driveTokenExpiresAt);
+        if (user && driveAccessToken) {
+            authedFetch('/api/video-proxy/session', { method: 'POST' }).catch(() => {});
+        }
+    }, [user, driveAccessToken, driveTokenExpiresAt]);
 
     const signInWithGoogle = useCallback(async () => {
         const provider = new GoogleAuthProvider();
@@ -120,7 +138,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
             const credential = GoogleAuthProvider.credentialFromResult(result);
             if (credential?.accessToken) {
                 setDriveAccessToken(credential.accessToken);
-                persistDriveToken(credential.accessToken);
+                setDriveTokenExpiresAt(persistDriveToken(credential.accessToken));
             }
 
             // Initialize user document in Firestore on first sign-in
@@ -148,8 +166,10 @@ export function AuthProvider({ children }: AuthProviderProps) {
             const credential = GoogleAuthProvider.credentialFromResult(result);
             if (credential?.accessToken) {
                 setDriveAccessToken(credential.accessToken);
-                persistDriveToken(credential.accessToken);
+                setDriveTokenExpiresAt(persistDriveToken(credential.accessToken));
+                return credential.accessToken;
             }
+            return null;
         } catch (error) {
             console.error('Drive reconnect failed:', error);
             throw error;
@@ -160,6 +180,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
         try {
             await signOut(auth);
             setDriveAccessToken(null);
+            setDriveTokenExpiresAt(null);
             clearPersistedDriveToken();
         } catch (error) {
             console.error('Sign-out failed:', error);
@@ -168,7 +189,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     }, []);
 
     return (
-        <AuthContext.Provider value={{ user, loading, driveAccessToken, signInWithGoogle, reconnectDrive, logout }}>
+        <AuthContext.Provider value={{ user, loading, driveAccessToken, driveTokenExpiresAt, signInWithGoogle, reconnectDrive, logout }}>
             {children}
         </AuthContext.Provider>
     );

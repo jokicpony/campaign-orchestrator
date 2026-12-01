@@ -1,22 +1,26 @@
 'use client';
 
-import React, { useState, useCallback, useMemo } from 'react';
-import { Campaign, AdRow, CopyItem, AdRowSlots, SlotItem, BrainConfig, Asset, GlobalPromptSettings, CampaignBrief, normalizeHeadlineSlots } from '@/types';
+import React, { useState, useCallback, useMemo, useRef, useLayoutEffect } from 'react';
+import { Campaign, AdRow, AdType, CopyItem, AdRowSlots, SlotItem, Asset, GlobalPromptSettings, CampaignBrief, normalizeHeadlineSlots, mergeAdTypes } from '@/types';
 import { DndProvider } from '@/lib/dnd';
-import { Brain } from './Brain';
-import { Palette } from './Palette';
-import { AssemblyLine } from './AssemblyLine';
+import { CopywriterPanel, type CopywriterHandle } from './Copywriter';
+import { CampaignContextButton, CampaignContextPanel } from './CampaignContext';
+import { Palette, type CopyView, type PaletteTab } from './Palette';
+import type { CopyTarget, UseCopyResult } from './CopyTarget';
+import { AssemblyLine, type AssemblyView } from './AssemblyLine';
 import { AssetLibrary } from './AssetLibrary';
 import { AdNamer } from './AdNamer';
-import { FolderOpen, Brain as BrainIcon, Settings2, Tag } from 'lucide-react';
+import { FolderOpen, Settings2, Tag } from 'lucide-react';
 import { useMetaConnection } from '@/hooks';
 import { useAuth } from '@/components/AuthContext';
 import { loadFolderAssets } from '@/lib/google';
+import { findSlotFor, rowLabel } from '@/lib/ai/rowContext';
+import { countPhrase, pickTopCopy } from '@/lib/ai/prompts';
+import { aggregateTopCopy } from '@/lib/meta/topCopy';
+import { copyUsage } from '@/lib/activePalette';
 
 // Default brief for legacy campaigns that don't have the brief property
 const DEFAULT_BRIEF: CampaignBrief = {
-    productId: null,
-    targetAudience: '',
     keyMessages: '',
     driveFolderUrl: null,
 };
@@ -26,54 +30,73 @@ interface BuildModeProps {
     campaign: Campaign;
     onUpdateCampaign: (updates: Partial<Campaign>, actionDescription?: string) => void;
     globalSettings: GlobalPromptSettings;
-    onUpdateGlobalSettings: (updates: Partial<GlobalPromptSettings>) => Promise<void>;
+    /** Other campaigns, for "Copy context from campaign" */
+    otherCampaigns: { id: string; name: string; brief?: CampaignBrief }[];
 }
 
-type TabId = 'assets' | 'brain' | 'assembly' | 'namer';
+type TabId = 'assets' | 'assembly' | 'namer';
+
+// Split-screen palette is a per-browser preference
+const WIDE_PALETTE_KEY = 'mco.paletteWide';
+function readWidePalette(): boolean {
+    try { return typeof window !== 'undefined' && window.localStorage.getItem(WIDE_PALETTE_KEY) === '1'; } catch { return false; }
+}
+
+// Focus or All ads is a per-browser preference too; Focus by default
+const ASSEMBLY_VIEW_KEY = 'mco.assemblyView';
+function readAssemblyView(): AssemblyView {
+    try { return typeof window !== 'undefined' && window.localStorage.getItem(ASSEMBLY_VIEW_KEY) === 'all' ? 'all' : 'focus'; } catch { return 'focus'; }
+}
+
+// How much of the width the ad takes in Focus (the copy panel gets the rest)
+const FOCUS_SPLIT_KEY = 'mco.focusWidth';
+const FOCUS_SPLIT_DEFAULT = 45;
+function readFocusSplit(): number {
+    try {
+        const n = Number(typeof window !== 'undefined' ? window.localStorage.getItem(FOCUS_SPLIT_KEY) : NaN);
+        return n >= 30 && n <= 70 ? n : FOCUS_SPLIT_DEFAULT;
+    } catch { return FOCUS_SPLIT_DEFAULT; }
+}
 
 // Tab configuration
 const TABS: { id: TabId; label: string; icon: React.ReactNode }[] = [
     { id: 'assets', label: 'Assets', icon: <FolderOpen size={16} /> },
-    { id: 'brain', label: 'AI Co-Writer', icon: <BrainIcon size={16} /> },
     { id: 'assembly', label: 'Assembly', icon: <Settings2 size={16} /> },
-    { id: 'namer', label: 'Ad Namer', icon: <Tag size={16} /> },
+    { id: 'namer', label: 'Offline Ad Namer', icon: <Tag size={16} /> },
 ];
-
-// Calculate how many times each Active Palette item is used in rows
-function calculateUsageCounts(rows: AdRow[], activeItems: CopyItem[]): Map<string, number> {
-    const counts = new Map<string, number>();
-
-    // Initialize all active items to 0
-    activeItems.forEach(item => counts.set(item.id, 0));
-
-    // Count usage in all rows
-    rows.forEach(row => {
-        // Carousels publish only Primary Text 1 — copy parked in hidden
-        // PT slots 2–5 shouldn't count as "used"
-        const primaryTexts = row.adType === 'carousel'
-            ? row.slots.primaryTexts.slice(0, 1)
-            : row.slots.primaryTexts;
-        const allSlots = [...primaryTexts, ...row.slots.headlines];
-        allSlots.forEach(slot => {
-            if (slot) {
-                const masterId = slot.masterItem.id;
-                if (counts.has(masterId)) {
-                    counts.set(masterId, (counts.get(masterId) || 0) + 1);
-                }
-            }
-        });
-    });
-
-    return counts;
-}
 
 function BuildModeContent({
     campaign,
     onUpdateCampaign,
     globalSettings,
+    otherCampaigns,
 }: BuildModeProps) {
     const [activeTab, setActiveTab] = useState<TabId>('assembly');
-    const [isPaletteCollapsed, setIsPaletteCollapsed] = useState(false);
+    const [isContextOpen, setIsContextOpen] = useState(false);
+    // The copywriter's "Context" links open it on the Assembly Line.
+    const openContext = useCallback(() => {
+        setActiveTab('assembly');
+        setIsContextOpen(true);
+    }, []);
+    const [assemblyView, setAssemblyViewState] = useState<AssemblyView>(readAssemblyView);
+    // All ads starts with the copy panel folded (Focus docks it beside the ad instead)
+    const [isPaletteCollapsed, setIsPaletteCollapsed] = useState(() => readAssemblyView() === 'all');
+    const setAssemblyView = useCallback((view: AssemblyView) => {
+        setAssemblyViewState(view);
+        if (view === 'all') setIsPaletteCollapsed(true);
+        try { window.localStorage.setItem(ASSEMBLY_VIEW_KEY, view); } catch { /* private mode */ }
+    }, []);
+    const [paletteTab, setPaletteTab] = useState<PaletteTab>('copy');
+    const [copyView, setCopyView] = useState<CopyView>('top');
+    // The selected ad: Use fills it and the copywriter writes for it. It follows the row you work in.
+    const [copyTargetId, setCopyTargetId] = useState<string | null>(campaign.rows[0]?.id ?? null);
+    const [isPaletteWide, setIsPaletteWide] = useState(readWidePalette);
+    const toggleWidePalette = useCallback(() => {
+        setIsPaletteWide(wide => {
+            try { window.localStorage.setItem(WIDE_PALETTE_KEY, wide ? '0' : '1'); } catch { /* private mode */ }
+            return !wide;
+        });
+    }, []);
     const [driveAssets, setDriveAssets] = useState<Asset[]>([]);
     const [isImportingFromMeta, setIsImportingFromMeta] = useState(false);
     const [isAssetsLoading, setIsAssetsLoading] = useState(false);
@@ -85,9 +108,9 @@ function BuildModeContent({
     // Safe brief reference - handle legacy campaigns without brief
     const safeBrief: CampaignBrief = campaign.brief ?? DEFAULT_BRIEF;
 
-    // Calculate usage counts for Active Palette items
-    const usageCounts = useMemo(() =>
-        calculateUsageCounts(campaign.rows, campaign.palette.active),
+    // Which ads use each Active Palette item
+    const usage = useMemo(() =>
+        copyUsage(campaign.rows, campaign.palette.active),
         [campaign.rows, campaign.palette.active]
     );
 
@@ -95,11 +118,23 @@ function BuildModeContent({
     // Campaign Brief Handlers
     // ========================================
 
+    // Latest campaign for async callbacks (page reads finish after more edits).
+    // A layout effect, so it's current before the rows' own effects run (an ad
+    // name saving itself reads it in the same commit as the change behind it).
+    const campaignRef = useRef(campaign);
+    useLayoutEffect(() => { campaignRef.current = campaign; }, [campaign]);
+
     const handleBriefChange = useCallback((updates: Partial<CampaignBrief>) => {
         onUpdateCampaign({
-            brief: { ...safeBrief, ...updates },
+            brief: { ...(campaignRef.current.brief ?? DEFAULT_BRIEF), ...updates },
         });
-    }, [safeBrief, onUpdateCampaign]);
+    }, [onUpdateCampaign]);
+
+    const updateBrief = useCallback((update: (brief: CampaignBrief) => CampaignBrief) => {
+        const next = update(campaignRef.current.brief ?? DEFAULT_BRIEF);
+        campaignRef.current = { ...campaignRef.current, brief: next };
+        onUpdateCampaign({ brief: next });
+    }, [onUpdateCampaign]);
 
     // Drive folder URL handler
     const handleDriveFolderUrlChange = useCallback((url: string | null) => {
@@ -111,14 +146,17 @@ function BuildModeContent({
         setDriveAssets(assets);
     }, []);
 
+    const extractFolderId = (folderUrl: string): string | null => {
+        const match = folderUrl.match(/folders\/([a-zA-Z0-9_-]{1,200})/);
+        const candidate = match?.[1] || folderUrl.trim();
+        return /^[a-zA-Z0-9_-]{1,200}$/.test(candidate) ? candidate : null;
+    };
+
     // Refresh assets from stored folder URL (called after Drive reconnect)
     const handleRefreshAssets = useCallback(async () => {
         const folderUrl = safeBrief.driveFolderUrl;
         if (!folderUrl || !driveAccessToken) return;
-
-        // Extract folder ID from URL
-        const match = folderUrl.match(/folders\/([a-zA-Z0-9_-]+)/);
-        const folderId = match?.[1] || folderUrl;
+        const folderId = extractFolderId(folderUrl);
         if (!folderId) return;
 
         setIsAssetsLoading(true);
@@ -133,16 +171,27 @@ function BuildModeContent({
     }, [safeBrief.driveFolderUrl, driveAccessToken]);
 
     // Auto-refresh assets when Drive reconnects and assets are empty
-    // This handles the OAuth redirect case where the inline callback can't execute
+    // (async IIFE avoids calling setState synchronously inside the effect body)
     React.useEffect(() => {
-        // Only auto-refresh if:
-        // 1. We have a stored folder URL
-        // 2. Drive is now connected
-        // 3. Assets are currently empty (need reloading)
-        if (safeBrief.driveFolderUrl && driveAccessToken && driveAssets.length === 0) {
-            handleRefreshAssets();
-        }
-    }, [safeBrief.driveFolderUrl, driveAccessToken, driveAssets.length, handleRefreshAssets]);
+        const folderUrl = safeBrief.driveFolderUrl;
+        if (!folderUrl || !driveAccessToken || driveAssets.length > 0) return;
+        const folderId = extractFolderId(folderUrl);
+        if (!folderId) return;
+
+        let cancelled = false;
+        (async () => {
+            setIsAssetsLoading(true);
+            try {
+                const loadedAssets = await loadFolderAssets(driveAccessToken, folderId);
+                if (!cancelled) setDriveAssets(loadedAssets);
+            } catch (err) {
+                if (!cancelled) console.error('Failed to refresh assets:', err);
+            } finally {
+                if (!cancelled) setIsAssetsLoading(false);
+            }
+        })();
+        return () => { cancelled = true; };
+    }, [safeBrief.driveFolderUrl, driveAccessToken, driveAssets.length]);
 
     // ========================================
     // Palette Handlers
@@ -167,23 +216,6 @@ function BuildModeContent({
         }, `Add ${newItems.length} to Active Palette`);
     }, [campaign.palette, onUpdateCampaign]);
 
-    // Add manual copy to palette
-    const handleAddManualCopy = useCallback((text: string, type: 'headline' | 'primary_text') => {
-        const newItem: CopyItem = {
-            id: `manual-${Date.now()}`,
-            text,
-            type,
-            source: 'manual',
-            createdAt: new Date(),
-        };
-        onUpdateCampaign({
-            palette: {
-                ...campaign.palette,
-                active: [...campaign.palette.active, newItem],
-            },
-        }, 'Add manual copy');
-    }, [campaign.palette, onUpdateCampaign]);
-
     const handleRemoveFromActive = useCallback((id: string) => {
         onUpdateCampaign({
             palette: {
@@ -193,150 +225,74 @@ function BuildModeContent({
         }, 'Remove from Active Palette');
     }, [campaign.palette, onUpdateCampaign]);
 
-    // Import top performers from Meta
+    const handleRemoveManyFromActive = useCallback((ids: string[]) => {
+        const drop = new Set(ids);
+        onUpdateCampaign({
+            palette: {
+                ...campaign.palette,
+                active: campaign.palette.active.filter(item => !drop.has(item.id)),
+            },
+        }, `Remove ${ids.length} from Active Palette`);
+    }, [campaign.palette, onUpdateCampaign]);
+
+    // Import top performers from Meta: the copy behind most of the spend (see topCopy.ts)
+    const [importNote, setImportNote] = useState<{ ok: boolean; message: string } | null>(null);
+    const mountedRef = useRef(true);
+    React.useEffect(() => {
+        mountedRef.current = true;
+        return () => { mountedRef.current = false; };
+    }, []);
     const handleImportFromMeta = useCallback(async (productFilter?: string) => {
         setIsImportingFromMeta(true);
+        setImportNote(null);
         try {
-            // Fetch more ads to get a good sample, then we'll take top 25%
-            const topPerformers = await fetchTopPerformers({ datePreset: 'last_90d', limit: 200 });
-
-            // Apply product filter if provided (case-insensitive match on ad name)
-            const filteredPerformers = productFilter
-                ? topPerformers.filter(p =>
-                    p.adName.toLowerCase().includes(productFilter.toLowerCase()) ||
-                    p.campaignName.toLowerCase().includes(productFilter.toLowerCase())
-                )
-                : topPerformers;
-
-            if (filteredPerformers.length === 0) {
-                console.log(`No ads found matching filter: ${productFilter}`);
+            const filter = productFilter?.trim();
+            // Meta matches the filter, so every ad is searched; aggregateTopCopy checks it again.
+            const ads = await fetchTopPerformers({ datePreset: 'last_90d', limit: 200, productFilter: filter || undefined });
+            if (!mountedRef.current) return;
+            const { items, matchedAds } = aggregateTopCopy(ads, filter);
+            if (matchedAds === 0 || items.length === 0) {
+                setImportNote({ ok: false, message: filter ? `No ads with spend in the last 90 days match "${filter}".` : 'No ads with spend in the last 90 days.' });
                 return;
             }
-
-            // Aggregate metrics by unique copy text
-            // Key: normalized text, Value: aggregated metrics
-            interface AggregatedCopy {
-                text: string;
-                type: 'headline' | 'primary_text';
-                totalSpend: number;
-                totalImpressions: number;
-                totalClicks: number;
-                adCount: number;
-                roasValues: number[];
-                adNames: Set<string>;  // Track which ads this copy appeared in
-            }
-
-            const primaryTextMap = new Map<string, AggregatedCopy>();
-            const headlineMap = new Map<string, AggregatedCopy>();
-
-            filteredPerformers.forEach((performer) => {
-                // Aggregate primary texts
-                if (performer.primaryText) {
-                    const key = performer.primaryText.trim();
-                    const existing = primaryTextMap.get(key);
-                    if (existing) {
-                        existing.totalSpend += performer.spend;
-                        existing.totalImpressions += performer.impressions;
-                        existing.totalClicks += performer.clicks;
-                        existing.adCount += 1;
-                        if (performer.roas) existing.roasValues.push(performer.roas);
-                        existing.adNames.add(performer.adName);
-                    } else {
-                        primaryTextMap.set(key, {
-                            text: performer.primaryText,
-                            type: 'primary_text',
-                            totalSpend: performer.spend,
-                            totalImpressions: performer.impressions,
-                            totalClicks: performer.clicks,
-                            adCount: 1,
-                            roasValues: performer.roas ? [performer.roas] : [],
-                            adNames: new Set([performer.adName]),
-                        });
-                    }
-                }
-
-                // Aggregate headlines
-                if (performer.headline) {
-                    const key = performer.headline.trim();
-                    const existing = headlineMap.get(key);
-                    if (existing) {
-                        existing.totalSpend += performer.spend;
-                        existing.totalImpressions += performer.impressions;
-                        existing.totalClicks += performer.clicks;
-                        existing.adCount += 1;
-                        if (performer.roas) existing.roasValues.push(performer.roas);
-                        existing.adNames.add(performer.adName);
-                    } else {
-                        headlineMap.set(key, {
-                            text: performer.headline,
-                            type: 'headline',
-                            totalSpend: performer.spend,
-                            totalImpressions: performer.impressions,
-                            totalClicks: performer.clicks,
-                            adCount: 1,
-                            roasValues: performer.roas ? [performer.roas] : [],
-                            adNames: new Set([performer.adName]),
-                        });
-                    }
-                }
-            });
-
-            // Convert maps to arrays and sort by total spend
-            const allAggregated = [
-                ...Array.from(primaryTextMap.values()),
-                ...Array.from(headlineMap.values()),
-            ].sort((a, b) => b.totalSpend - a.totalSpend);
-
-            // Take top 50%
-            const top50PercentCount = Math.max(1, Math.ceil(allAggregated.length * 0.50));
-            const topItems = allAggregated.slice(0, top50PercentCount);
-
-            // Convert to CopyItem format
-            const newHistoricalItems: CopyItem[] = topItems.map((item, index) => {
-                // Calculate weighted average CTR
-                const ctr = item.totalImpressions > 0
-                    ? (item.totalClicks / item.totalImpressions) * 100
-                    : 0;
-
-                // Calculate average ROAS
-                const avgRoas = item.roasValues.length > 0
-                    ? item.roasValues.reduce((a, b) => a + b, 0) / item.roasValues.length
-                    : undefined;
-
-                return {
-                    id: `meta-${item.type === 'headline' ? 'h' : 'pt'}-${index}-${Date.now()}`,
-                    text: item.text,
-                    type: item.type,
+            const now = Date.now();
+            const current = campaignRef.current;
+            const keyOf = (i: { type: string; text: string }) => `${i.type}:${i.text.trim().replace(/\s+/g, ' ').toLowerCase()}`;
+            const existing = new Set(current.palette.historical.map(keyOf));
+            const fresh: CopyItem[] = items
+                .filter(i => !existing.has(keyOf(i)))
+                .map((i, index) => ({
+                    id: `meta-${i.type === 'headline' ? 'h' : 'pt'}-${index}-${now}`,
+                    text: i.text,
+                    type: i.type,
                     source: 'historical' as const,
-                    metrics: {
-                        spend: item.totalSpend,
-                        ctr: ctr,
-                        roas: avgRoas,
-                    },
-                    sourceAdNames: Array.from(item.adNames),  // Store ad names for filtering
+                    metrics: { spend: i.spend, ctr: i.ctr, roas: i.roas },
+                    sourceAdNames: i.adNames,
                     createdAt: new Date(),
-                };
-            });
-
-            // Deduplicate against existing items
-            const existingTexts = new Set(campaign.palette.historical.map(i => i.text.trim()));
-            const uniqueNewItems = newHistoricalItems.filter(item => !existingTexts.has(item.text.trim()));
-
-            if (uniqueNewItems.length > 0) {
-                const filterNote = productFilter ? ` (filtered by "${productFilter}")` : '';
-                onUpdateCampaign({
-                    palette: {
-                        ...campaign.palette,
-                        historical: [...uniqueNewItems, ...campaign.palette.historical],
-                    },
-                }, `Imported ${uniqueNewItems.length} top performers from Meta (top 50% by spend)${filterNote}`);
+                }));
+            const count = (type: CopyItem['type']) => {
+                const n = fresh.filter(i => i.type === type).length;
+                return `${n} ${type === 'headline' ? (n === 1 ? 'headline' : 'headlines') : (n === 1 ? 'primary text' : 'primary texts')}`;
+            };
+            const from = filter ? ` from "${filter}" ads` : '';
+            if (fresh.length === 0) {
+                setImportNote({ ok: true, message: `Already up to date${from}.` });
+                return;
             }
+            const merged = [...fresh, ...current.palette.historical]
+                .sort((a, b) => (b.metrics?.spend ?? 0) - (a.metrics?.spend ?? 0));
+            onUpdateCampaign({
+                palette: { ...current.palette, historical: merged },
+            }, `Import ${fresh.length} top performers from Meta`);
+            setImportNote({ ok: true, message: `Added ${count('headline')} and ${count('primary_text')}${from}.` });
         } catch (error) {
+            if (!mountedRef.current) return;
             console.error('Failed to import from Meta:', error);
+            setImportNote({ ok: false, message: `Couldn't import from Meta: ${error instanceof Error ? error.message : 'unknown error'}` });
         } finally {
-            setIsImportingFromMeta(false);
+            if (mountedRef.current) setIsImportingFromMeta(false);
         }
-    }, [fetchTopPerformers, campaign.palette, onUpdateCampaign]);
+    }, [fetchTopPerformers, onUpdateCampaign]);
 
     // Clear the historical palette (does not affect active palette)
     const handleClearHistorical = useCallback(() => {
@@ -417,13 +373,27 @@ function BuildModeContent({
     // Assembly Line Handlers
     // ========================================
 
+    // Builds on the latest rows (campaignRef), so updates from several rows in
+    // one tick, such as ad names saving themselves, don't overwrite each other.
     const handleUpdateRow = useCallback((rowId: string, updates: Partial<AdRow>) => {
-        onUpdateCampaign({
-            rows: campaign.rows.map(row =>
-                row.id === rowId ? { ...row, ...updates, updatedAt: new Date() } : row
-            ),
-        }, 'Update row');
-    }, [campaign.rows, onUpdateCampaign]);
+        const current = campaignRef.current;
+        const rows = current.rows.map(row =>
+            row.id === rowId ? { ...row, ...updates, updatedAt: new Date() } : row
+        );
+        campaignRef.current = { ...current, rows };
+        onUpdateCampaign({ rows }, 'Update row');
+    }, [onUpdateCampaign]);
+
+    // The copywriter's type picker: same as picking a type on the row (assets are kept)
+    const handleSetAdType = useCallback((rowId: string, adType: AdType) => {
+        const row = campaignRef.current.rows.find(r => r.id === rowId);
+        if (!row) return;
+        handleUpdateRow(rowId, {
+            adType,
+            slots: { ...row.slots, headlines: normalizeHeadlineSlots(row.slots.headlines, adType, row.assets.length) },
+        });
+    }, [handleUpdateRow]);
+    const adTypes = useMemo(() => mergeAdTypes(globalSettings.adTypes), [globalSettings.adTypes]);
 
     const handleDeleteRow = useCallback((rowId: string) => {
         onUpdateCampaign({
@@ -444,6 +414,7 @@ function BuildModeContent({
             const newRows = [...campaign.rows];
             newRows.splice(index + 1, 0, newRow);
             onUpdateCampaign({ rows: newRows }, 'Duplicate row');
+            setCopyTargetId(newRow.id);
         }
     }, [campaign.rows, onUpdateCampaign]);
 
@@ -467,6 +438,7 @@ function BuildModeContent({
             const newRows = [...campaign.rows];
             newRows.splice(index + 1, 0, newRow);
             onUpdateCampaign({ rows: newRows }, 'Duplicate structure');
+            setCopyTargetId(newRow.id);
         }
     }, [campaign.rows, onUpdateCampaign]);
 
@@ -485,6 +457,7 @@ function BuildModeContent({
             updatedAt: new Date(),
         };
         onUpdateCampaign({ rows: [...campaign.rows, newRow] }, 'Add row');
+        setCopyTargetId(newRow.id);
     }, [campaign.rows, onUpdateCampaign]);
 
     // Apply to All Rows - applies a single slot item to the same position in all rows
@@ -521,42 +494,143 @@ function BuildModeContent({
     }, [campaign.rows, onUpdateCampaign]);
 
     // ========================================
-    // Brain Config (Runtime session state)
+    // Copywriter
     // ========================================
 
-    // Session-level state for Brain controls (not persisted to campaign)
-    const [sessionTemperature, setSessionTemperature] = useState(globalSettings.defaultTemperature);
-    const [sessionModifiers, setSessionModifiers] = useState<string[]>([]);
-    const [sessionPersonaId, setSessionPersonaId] = useState<string | undefined>(undefined);
+    const copywriterRef = useRef<CopywriterHandle>(null);
+    // Focus: the copy panel is docked to the right of the ad, always open
+    const docked = activeTab === 'assembly' && assemblyView === 'focus' && campaign.rows.length > 0;
+    const workRef = useRef<HTMLDivElement>(null);
+    const [focusSplit, setFocusSplit] = useState(readFocusSplit);
+    // Drag the bar between the ad (left) and the copy panel (right); double-click resets it
+    const startSplitDrag = useCallback((e: React.PointerEvent) => {
+        const box = workRef.current?.getBoundingClientRect();
+        if (!box) return;
+        e.preventDefault();
+        let last = focusSplit;
+        const move = (ev: PointerEvent) => {
+            last = Math.round(Math.min(70, Math.max(30, ((ev.clientX - box.left) / box.width) * 100)));
+            setFocusSplit(last);
+        };
+        const up = () => {
+            window.removeEventListener('pointermove', move);
+            window.removeEventListener('pointerup', up);
+            window.removeEventListener('pointercancel', up);
+            try { window.localStorage.setItem(FOCUS_SPLIT_KEY, String(last)); } catch { /* private mode */ }
+        };
+        window.addEventListener('pointermove', move);
+        window.addEventListener('pointerup', up);
+        window.addEventListener('pointercancel', up);
+    }, [focusSplit]);
+    const resetSplit = useCallback(() => {
+        setFocusSplit(FOCUS_SPLIT_DEFAULT);
+        try { window.localStorage.removeItem(FOCUS_SPLIT_KEY); } catch { /* private mode */ }
+    }, []);
+    const paletteCollapsed = !docked && isPaletteCollapsed;
+    // Keep the target on a real row (rows get added, deleted, reordered)
+    const effectiveTargetId = campaign.rows.some(r => r.id === copyTargetId) ? copyTargetId : campaign.rows[0]?.id ?? null;
 
-    // Create a runtime BrainConfig from campaign brief + session state
-    const brainConfig: BrainConfig = useMemo(() => ({
-        context: safeBrief.keyMessages,
-        temperature: sessionTemperature,
-        activeModifiers: sessionModifiers,
-        selectedProductId: safeBrief.productId || undefined,
-        selectedPersonaId: sessionPersonaId,
-    }), [safeBrief, sessionTemperature, sessionModifiers, sessionPersonaId]);
+    // The copywriter lives in the Palette: a row's sparkle opens it on the Copywriter tab.
+    const showCopywriter = useCallback(() => {
+        setIsPaletteCollapsed(false);
+        setPaletteTab('copy');
+        setCopyView('write');
+    }, []);
 
-    const handleBrainConfigChange = useCallback((updates: Partial<BrainConfig>) => {
-        // Update session state for temperature, modifiers, and persona
-        if (updates.temperature !== undefined) {
-            setSessionTemperature(updates.temperature);
+    // A row's sparkle (All ads) opens that ad in Focus with the copywriter
+    const handleAimCopywriter = useCallback((rowId: string) => {
+        setCopyTargetId(rowId);
+        setAssemblyView('focus');
+        showCopywriter();
+        copywriterRef.current?.open();
+    }, [showCopywriter, setAssemblyView]);
+
+    // Top Performers are shared context for every row (part of the cached prefix)
+    const topCopy = useMemo(() => pickTopCopy(campaign.palette.historical.map(i => ({
+        type: i.type, text: i.text, spend: i.metrics?.spend, ctr: i.metrics?.ctr,
+    }))), [campaign.palette.historical]);
+
+    const handleRiff = useCallback((item: CopyItem) => {
+        showCopywriter();
+        copywriterRef.current?.riff(item);
+    }, [showCopywriter]);
+
+    const handleTargetRow = useCallback((rowId: string) => {
+        setCopyTargetId(rowId);
+        document.getElementById(`ad-row-${rowId}`)?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, []);
+
+    // Drop chosen copy into the row's next empty slot, and into the Active Palette.
+    const handleUseCopy = useCallback((rowId: string, item: CopyItem): UseCopyResult => {
+        const current = campaignRef.current;
+        const index = current.rows.findIndex(r => r.id === rowId);
+        if (index === -1) return { ok: false, message: 'That row no longer exists' };
+        const row = current.rows[index];
+        const place = findSlotFor(row, item.type, item.text);
+        const column = item.type === 'headline' ? 'Headline' : 'Primary text';
+        if (!place.ok) {
+            return {
+                ok: false,
+                message: place.reason === 'duplicate'
+                    ? `Already in ${rowLabel(row, index)}`
+                    : `${column} slots in ${rowLabel(row, index)} are full. Drag it onto one to replace it.`,
+            };
         }
-        if (updates.activeModifiers !== undefined) {
-            setSessionModifiers(updates.activeModifiers);
+        const norm = (t: string) => t.trim().toLowerCase();
+        const existing = current.palette.active.find(a => a.type === item.type && norm(a.text) === norm(item.text));
+        // New to Active: keep where it came from (top performer, AI); a top performer gets its own id, as when dragged in.
+        const master: CopyItem = existing ?? {
+            ...item,
+            id: item.source === 'historical' ? `${item.id}-copy-${Date.now()}` : item.id,
+            source: item.source ?? 'ai_generated',
+            createdAt: new Date(),
+        };
+        const key = item.type === 'headline' ? 'headlines' : 'primaryTexts';
+        const nextSlots = [...row.slots[key]];
+        nextSlots[place.slotIndex] = { masterItem: master, isCustomized: false };
+        const updates: Partial<Campaign> = {
+            rows: current.rows.map(r => (r.id === rowId
+                ? { ...r, slots: { ...r.slots, [key]: nextSlots }, updatedAt: new Date() }
+                : r)),
+            palette: existing ? current.palette : { ...current.palette, active: [...current.palette.active, master] },
+        };
+        campaignRef.current = { ...current, ...updates } as Campaign;
+        onUpdateCampaign(updates, 'Use copy');
+        return { ok: true, message: `Added to ${rowLabel(row, index)} · ${column} ${place.slotIndex + 1}` };
+    }, [onUpdateCampaign]);
+
+    // Fill this ad: each piece goes into the row's next empty slot of its type, in
+    // order, until it has what was asked for (copy already in the ad is skipped).
+    const handleFill = useCallback((rowId: string, items: CopyItem[], counts: { headlines: number; primaryTexts: number }): UseCopyResult => {
+        const placed = { headlines: 0, primaryTexts: 0 };
+        for (const item of items) {
+            const key = item.type === 'headline' ? 'headlines' : 'primaryTexts';
+            if (placed[key] >= counts[key]) continue;
+            if (handleUseCopy(rowId, item).ok) placed[key]++;
         }
-        if (updates.selectedPersonaId !== undefined) {
-            setSessionPersonaId(updates.selectedPersonaId);
+        const rows = campaignRef.current.rows;
+        const index = rows.findIndex(r => r.id === rowId);
+        const label = index >= 0 ? rowLabel(rows[index], index) : 'the ad';
+        if (placed.headlines + placed.primaryTexts === 0) {
+            return { ok: false, message: `Nothing went into ${label}: its slots are full or already hold this copy.` };
         }
-        // Persist context and product selection to campaign brief
-        if (updates.context !== undefined) {
-            handleBriefChange({ keyMessages: updates.context });
-        }
-        if (updates.selectedProductId !== undefined) {
-            handleBriefChange({ productId: updates.selectedProductId || null });
-        }
-    }, [handleBriefChange]);
+        return { ok: true, message: `Filled ${countPhrase(placed)} in ${label}.` };
+    }, [handleUseCopy]);
+
+    // The selected ad as every copy card sees it: Use, "In ad" and "Full" all come from here.
+    const copyTarget = useMemo<CopyTarget>(() => {
+        const index = campaign.rows.findIndex(r => r.id === effectiveTargetId);
+        const row = index >= 0 ? campaign.rows[index] : null;
+        return {
+            label: row ? rowLabel(row, index) : null,
+            placeFor: item => {
+                if (!row) return null;
+                const place = findSlotFor(row, item.type, item.text);
+                return place.ok ? 'free' : place.reason === 'duplicate' ? 'in' : 'full';
+            },
+            use: item => (row ? handleUseCopy(row.id, item) : { ok: false, message: 'Add an ad first' }),
+        };
+    }, [campaign.rows, effectiveTargetId, handleUseCopy]);
 
     // ========================================
     // Render
@@ -586,9 +660,12 @@ function BuildModeContent({
             </div>
 
             {/* Main Content Area */}
-            <div className="flex flex-1 overflow-hidden">
-                {/* Tab Content */}
-                <div className="flex-1 overflow-hidden">
+            <div ref={workRef} className="flex flex-1 overflow-hidden">
+                {/* Tab Content (Focus: the ad in a column on the left, the copy panel on the right) */}
+                <div
+                    className={docked ? 'flex flex-col h-full min-w-0 shrink-0' : 'flex-1 overflow-hidden'}
+                    style={docked ? { width: `${focusSplit}%` } : undefined}
+                >
                     <div className="h-full" style={{ display: activeTab === 'assets' ? 'block' : 'none' }}>
                         <AssetLibrary
                             driveFolderUrl={safeBrief.driveFolderUrl}
@@ -598,18 +675,7 @@ function BuildModeContent({
                         />
                     </div>
 
-                    <div className="h-full" style={{ display: activeTab === 'brain' ? 'block' : 'none' }}>
-                        <Brain
-                            config={brainConfig}
-                            onConfigChange={handleBrainConfigChange}
-                            onAddToActive={handleAddToActive}
-                            onRemoveFromActive={handleRemoveFromActive}
-                            globalSettings={globalSettings}
-                            campaignBrief={safeBrief}
-                        />
-                    </div>
-
-                    <div className="h-full" style={{ display: activeTab === 'assembly' ? 'block' : 'none' }}>
+                    <div className={docked ? 'flex flex-col flex-1 min-h-0' : 'h-full'} style={{ display: activeTab === 'assembly' ? (docked ? 'flex' : 'block') : 'none' }}>
                         <AssemblyLine
                             rows={campaign.rows}
                             onUpdateRow={handleUpdateRow}
@@ -625,6 +691,27 @@ function BuildModeContent({
                             onRefreshAssets={handleRefreshAssets}
                             hasFolderConfigured={!!safeBrief.driveFolderUrl}
                             isAssetsLoading={isAssetsLoading}
+                            copyTargetRowId={effectiveTargetId}
+                            onAimCopywriter={handleAimCopywriter}
+                            onSelectRow={setCopyTargetId}
+                            view={assemblyView}
+                            onViewChange={setAssemblyView}
+                            contextButton={
+                                <CampaignContextButton
+                                    brief={safeBrief}
+                                    open={isContextOpen}
+                                    onToggle={() => setIsContextOpen(o => !o)}
+                                />
+                            }
+                            contextPanel={
+                                <CampaignContextPanel
+                                    brief={safeBrief}
+                                    onBriefChange={updateBrief}
+                                    otherCampaigns={otherCampaigns}
+                                    open={isContextOpen}
+                                    onClose={() => setIsContextOpen(false)}
+                                />
+                            }
                         />
                     </div>
 
@@ -633,21 +720,66 @@ function BuildModeContent({
                     </div>
                 </div>
 
-                {/* Palette (Always Visible) */}
+                {docked && (
+                    <div
+                        role="separator"
+                        aria-orientation="vertical"
+                        aria-label="Resize the ad and the copy panel"
+                        title="Drag to resize · double-click to reset"
+                        onPointerDown={startSplitDrag}
+                        onDoubleClick={resetSplit}
+                        className="shrink-0 w-2 -mx-1 relative z-10 cursor-col-resize group flex items-center justify-center"
+                    >
+                        <span className="w-1 h-10 rounded-full bg-border group-hover:bg-amber-400/70 transition-colors" />
+                    </div>
+                )}
+
+                {/* Palette (Always Visible): copy library and the copywriter */}
                 <Palette
                     historicalItems={campaign.palette.historical}
                     activeItems={campaign.palette.active}
-                    onAddToActive={handleAddToActive}
                     onRemoveFromActive={handleRemoveFromActive}
+                    onRemoveManyFromActive={handleRemoveManyFromActive}
                     onEditActiveItem={handleEditActiveItem}
-                    onAddManualCopy={handleAddManualCopy}
-                    isCollapsed={isPaletteCollapsed}
+                    isCollapsed={paletteCollapsed}
                     onToggleCollapse={() => setIsPaletteCollapsed(!isPaletteCollapsed)}
-                    usageCounts={usageCounts}
+                    docked={docked}
+                    usage={usage}
                     onImportFromMeta={handleImportFromMeta}
                     isImportingFromMeta={isImportingFromMeta}
+                    importNote={importNote}
+                    onDismissImportNote={() => setImportNote(null)}
                     metaConnected={metaConnected}
                     onClearHistorical={handleClearHistorical}
+                    onRiff={handleRiff}
+                    rows={campaign.rows}
+                    targetRowId={effectiveTargetId}
+                    onTargetRow={handleTargetRow}
+                    target={copyTarget}
+                    tab={paletteTab}
+                    onTabChange={setPaletteTab}
+                    copyView={copyView}
+                    onCopyViewChange={setCopyView}
+                    isWide={isPaletteWide}
+                    onToggleWide={toggleWidePalette}
+                    copywriter={
+                        <CopywriterPanel
+                            ref={copywriterRef}
+                            campaignId={campaign.id}
+                            rows={campaign.rows}
+                            targetRowId={effectiveTargetId}
+                            brief={safeBrief}
+                            onBriefChange={updateBrief}
+                            globalSettings={globalSettings}
+                            target={copyTarget}
+                            onOpenContext={openContext}
+                            topCopy={topCopy}
+                            visible={!paletteCollapsed && paletteTab === 'copy' && copyView === 'write'}
+                            onFill={handleFill}
+                            adTypes={adTypes}
+                            onSetAdType={handleSetAdType}
+                        />
+                    }
                 />
             </div>
         </div>

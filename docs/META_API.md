@@ -6,9 +6,9 @@ for each ad type, the rules Meta enforces, and what we learned probing it. How
 publishing fits into the app is in [ARCHITECTURE.md](ARCHITECTURE.md#flow-4--publishing).
 
 Graph API **v25.0**, pinned in `src/lib/meta/constants.ts` (and separately in
-`functions/transcode-and-upload/src/index.ts`). v24 expired 6 Oct 2026; v25's
-end date isn't announced yet — check the
-[version changelog](https://developers.facebook.com/docs/graph-api/changelog/versions/).
+`functions/transcode-and-upload/src/index.ts` and `scripts/probe-multi-media.mts`).
+Check the [version changelog](https://developers.facebook.com/docs/graph-api/changelog/versions/)
+for version sunset dates.
 
 ## Campaigns and ad sets
 
@@ -23,14 +23,13 @@ end date isn't announced yet — check the
   have **no** budget and no `bid_strategy`. Budgets are in cents.
 - Targeting: countries from `DEFAULT_TARGET_COUNTRIES` (`['US']`,
   `src/lib/config/deployment.ts`), `age_min` from Settings → Ad Setup →
-  Audience Defaults (fallback `DEFAULT_AGE_MIN` = 18 — raise it for
-  age-restricted products), clamped to 13–65.
+  Audience Defaults (fallback `DEFAULT_AGE_MIN` = 18), clamped to 13–65.
 - **Special ad categories:** `FINANCIAL_PRODUCTS_SERVICES` (was `CREDIT`),
   `EMPLOYMENT`, `HOUSING`, `ISSUES_ELECTIONS_POLITICS` (was `SOCIAL_ISSUES…`).
   Campaigns also send `special_ad_category_country`. Housing, employment and
   financial ad sets omit age/gender and send
-  `targeting_automation.advantage_audience` (required on all versions from
-  27 Oct 2026). Meta may report `"NONE"` as a category — ignore it.
+  `targeting_automation.advantage_audience`. Meta may report `"NONE"` as a
+  category — ignore it.
 - `VALUE` (ROAS) optimisation needs a pixel `promoted_object`; non-Sales
   objectives use a Page `promoted_object`. Incremental attribution exists only
   for Sales; Awareness/Engagement need a 1-day-click `attribution_spec`.
@@ -40,37 +39,41 @@ end date isn't announced yet — check the
 `src/app/api/meta/upload/from-drive/route.ts` — server-to-server, the browser
 never touches the file.
 
-- **Images:** downloaded from Drive (`supportsAllDrives=true`), POSTed to
-  `/act_<id>/adimages` → `hash`. Identical bytes give the same hash, even
-  under different names.
-- **Videos ≤ 50 MB:** buffered and POSTed to `/act_<id>/advideos`.
-- **Videos > 50 MB:** sent to the transcode Cloud Function with an
-  `x-api-key` (`TRANSCODE_API_KEY`). It streams from Drive to disk, re-encodes
-  (H.264, ≤1920 wide, AAC, faststart) and uploads to Meta with the user's
-  tokens, which the request carries — the function is given no Google or Meta
-  credentials of its own. Without `VIDEO_TRANSCODE_FUNCTION_URL` every video takes the direct
-  path.
-- **Videos must finish processing before an ad can use them.** The publish
-  route polls every video in parallel (20 × 3 s). A video that reports
-  *failed processing* must be re-uploaded; retrying won't help. The thumbnail
-  is the `is_preferred` one from `/{video}/thumbnails` — the video's `picture`
-  is only 160×160.
+- **Images:** downloaded from Drive (`supportsAllDrives=true`, 30 MB streaming
+  cap), POSTed to `/act_<id>/adimages` → `hash`. Identical bytes give the same
+  hash, even under different names.
+- **Videos ≤ 50 MB:** streamed from Drive (up to 200 MB fallback cap if no
+  transcode function is configured) and POSTed to `/act_<id>/advideos`.
+- **Videos > 50 MB:** sent to the transcode Cloud Function with an `x-api-key`
+  (`TRANSCODE_API_KEY`). It streams from Drive to disk (1 GiB cap), re-encodes
+  (H.264, `yuv420p`, bounded to 1920×1080 preserving portrait or landscape
+  aspect ratio, AAC, faststart) and uploads to Meta in chunks with the user's
+  tokens, which the request carries — the function has no Google or Meta
+  credentials of its own. Without `VIDEO_TRANSCODE_FUNCTION_URL` every video
+  takes the direct path.
+- **Videos must finish processing before an ad can use them.** The wizard waits
+  for each video once per batch through `/api/meta/video-ready`, which polls
+  for up to 4 minutes (every 5 s, easing to 15 s); if still processing, the
+  wizard asks again twice (about 12 minutes total). A Graph error while polling
+  (such as a rate limit) stops the poll immediately. A video that reports
+  *failed processing* or *expired* must be re-uploaded; retrying won't help.
+  The thumbnail is the `is_preferred` one from `/{video}/thumbnails` — the
+  video's `picture` is only 160×160.
 
 ## Ads, by type
 
 All created with `POST /act_<id>/ads`, status PAUSED, `page_id` and
 `instagram_user_id` in `object_story_spec`, UTM parameters in
-`creative.url_tags` (never appended to the link), and the wizard's
-Advantage+ toggles as
+`creative.url_tags` (never appended to the link, leading `?` stripped), and the
+wizard's Advantage+ toggles as
 `degrees_of_freedom_spec.creative_features_spec.<feature>.enroll_status = OPT_IN`.
 Meta fills every toggle we don't send with an explicit `OPT_OUT`.
 
 **Instagram identity:** `instagram_user_id` is the selected Page's
-`instagram_business_account.id` (`src/lib/meta/client.ts`). Not the
-ad account's `/instagram_accounts`, not `ig_id` — this went back and forth
-four times before it stuck.
+`instagram_business_account.id` (`src/lib/meta/client.ts`). Not the ad
+account's `/instagram_accounts`, not `ig_id`.
 
-### Multi-Media (`multi_media`) — the current format
+### Multi-Media (`multi_media`)
 
 What Ads Manager calls **"Single image or video" with uploaded media**: one ad,
 up to 10 images and videos, Meta picks per placement. Public docs:
@@ -111,66 +114,33 @@ sharing a client-generated UUID `group_id`, each tagged with its
   width/height < 0.7 → `FULLSCREEN_VERTICAL` (9:16), < 0.9 → `VERTICAL` (4:5),
   ≤ 1.1 → `SQUARE`, else `HORIZONTAL`.
 - Membership comes from **file names** that match apart from a shape tag
-  (`Toast_1x1` + `Toast_9x16`; also `1080x1920`, `4-5`, `square`, `story`,
+  (`Spring_1x1` + `Spring_9x16`; also `1080x1920`, `4-5`, `square`, `story`,
   `vertical`…). A looser second pass pairs still-lone images that match apart
-  from version words (`HatLady_V1` square + `HatLady_V2` 9:16); it never joins
-  a stack the exact pass made and ignores numbered files and Canva `(1)`
-  copies.
+  from version words (`Hero_V1` square + `Hero_V2` 9:16); it never joins a
+  stack the exact pass made and ignores numbered files and Canva `(1)` copies.
 - One image per shape per stack. Videos never stack (Meta rejects `group_id`
   on videos). Images without dimensions stand alone.
 - The publish rename writes `AdName_<stack>_<1x1|9x16|4x5|wide>`, which reads
   back into the same stacks.
-- **Known mis-pair:** two different concepts named only by version
-  (`X_V1` square, `X_V2` vertical) stack together. Visible on the wizard's
-  confirm step.
+- **Known mis-pair:** two different concepts named only by version (`X_V1`
+  square, `X_V2` vertical) stack together. Visible on the wizard's confirm
+  step.
 
 **Limits:** 10 media, counting every shape in a stack (matches Ads Manager's
 count); duplicates are dropped before the cap; every video needs a thumbnail.
 
 **Read-back.** After creating the ad, the route reads
 `creative{media_sourcing_spec}` and compares our `source: "multi_media"` items
-and stack count with what it sent. Meta adds its own `related_media` /
-`gen_ai` items to ads built in Ads Manager (from Ads Manager's toggles — none
-appeared on API-created ads). Any shortfall becomes a warning shown as
-**"Published — check"**. Earlier mixed-media write shapes were accepted and
-then silently dropped videos, so read the warning.
+and stack count with what it sent. Meta may add its own `related_media` /
+`gen_ai` items in Ads Manager. Any shortfall or failed read-back becomes a
+warning shown as **"Published — check"**.
 
-**Verified (Oct 2026, validate-only and one real PAUSED ad):** image or video
-lead, videos only, single image/video, all 14 enhancements, Instagram
-identity, a 3-shape stack (1:1 + 4:5 + 9:16): all accepted and persisted
-exactly; Ads Manager shows the ad as "Uploaded media" with the stack intact.
-**Not yet verified:** a publish through the app itself, a wide (`HORIZONTAL`)
-image in a stack, objectives other than Sales, delivery per item
-(`/insights?breakdowns=media_asset` after spend).
+### Flexible (`flexible`) — retired
 
-### Flexible (`flexible`) — the previous format, kept as a fallback
-
-`creative_asset_groups_spec`, sent with the ad:
-
-```jsonc
-{
-  "creative": {
-    "object_story_spec": { "page_id": "…",
-      "link_data": { "link": "…", "image_hash": "<FIRST_IMAGE_HASH>" } },  // or video_data
-    "url_tags": "…"
-  },
-  "creative_asset_groups_spec": { "groups": [{
-    "images": [{ "hash": "…" }], "videos": [{ "video_id": "…" }],
-    "texts": [{ "text": "…", "text_type": "primary_text" }, { "text": "…", "text_type": "headline" }],
-    "call_to_action": { "type": "LEARN_MORE", "value": { "link": "…" } }
-  }] }
-}
-```
-
-- The image/video in `object_story_spec` **must be the group's first asset**
-  ("Flexible Format Image/Video Mismatch" otherwise).
-- Only `OUTCOME_SALES` and `OUTCOME_APP_PROMOTION` campaigns. The wizard
-  enforces this for new campaigns, not for existing ones.
-- **Meta removed this field from the read schema** (reading it errors on every
-  version) but still accepts it on write and converts it — stored Flexible
-  ads read back as multi-media items. It can stop working at any version
-  sunset. Multi-Media is its replacement; Flexible stays available as a
-  fallback.
+Earlier versions published Flexible ads through `creative_asset_groups_spec`, a
+write-only shim Meta converts into multi-media items. Multi-Media replaced it;
+legacy Flexible rows open as Multi-Media (`retireFlexible`) and the publish
+route rejects `flexible`.
 
 ### Carousel (`carousel`)
 
@@ -182,37 +152,74 @@ upload fails, the whole ad fails.
 
 ### Single Image / Single Video (`single_image`, `single_video`)
 
-Two steps: create an AdCreative with `object_story_spec` (`link_data` or
-`video_data`) plus `asset_feed_spec` `{bodies, titles, optimization_type:
-"DEGREES_OF_FREEDOM"}` for text variations, then the ad. **Without
-`optimization_type: DEGREES_OF_FREEDOM`, `asset_feed_spec` makes the ad set
-legacy Dynamic Creative, which allows only one ad.** Only the row's first asset
-is published.
+**One size:** two steps: create an AdCreative with `object_story_spec`
+(`link_data` or `video_data`) plus `asset_feed_spec` `{bodies, titles,
+optimization_type: "DEGREES_OF_FREEDOM"}` for text variations, then the ad.
+**Without `optimization_type: DEGREES_OF_FREEDOM`, `asset_feed_spec` makes the
+ad set legacy Dynamic Creative, which allows only one ad.**
+
+**Up to 3 sizes.** A row can hold one size per shape; `singleAdSizes`
+(`src/lib/meta/multiMedia.ts`) picks them (the first asset leads; extras must
+be the same media type with a known, new shape) and assigns placements. Feed
+takes 4:5, else 1:1, else 9:16, and wide only when it's the only other shape.
+
+| Sizes | 9:16 | 4:5 | 1:1 | Wide |
+|---|---|---|---|---|
+| 9:16 + 4:5 | Stories & Reels | Feed & everything else | | |
+| 9:16 + 1:1 | Stories & Reels | | Feed & everything else | |
+| 9:16 + 4:5 + 1:1 | Stories & Reels | Feed | Everything else | |
+| 4:5 + wide | | Feed & everything else | | Right column & search (images), in-stream (videos) |
+| 9:16 + wide | Feed & everything else | | | Right column & search (images), in-stream (videos) |
+
+Multi-size singles publish inline (one `POST /ads`) with **placement asset
+customization**, built by `buildPlacementSpec`.
+
+```jsonc
+"object_story_spec": { "page_id": "…", "instagram_user_id": "…" },   // no link_data / video_data
+"asset_feed_spec": {
+  "images": [{ "hash": "<H1>", "adlabels": [{ "name": "size_1" }] }, …],
+  // or "videos": [{ "video_id": "<V1>", "thumbnail_url": "…", "adlabels": [{ "name": "size_1" }] }, …]
+  // every text carries every rule's label, so each placement rotates all of them
+  "bodies": [{ "text": "…", "adlabels": [{ "name": "body_r1" }, { "name": "body_r2" }] }, …],   // up to 5
+  "titles": [{ "text": "…", "adlabels": [{ "name": "title_r1" }, { "name": "title_r2" }] }, …],
+  "link_urls": [{ "website_url": "…" }], "call_to_action_types": ["SHOP_NOW"],
+  "ad_formats": ["SINGLE_IMAGE"],            // or SINGLE_VIDEO
+  "optimization_type": "PLACEMENT",
+  "asset_customization_rules": [
+    { "customization_spec": { "publisher_platforms": ["facebook", "instagram"],
+        "facebook_positions": ["story", "facebook_reels"], "instagram_positions": ["story", "reels"] },
+      "image_label": { "name": "size_2" },   // video_label for videos
+      "body_label": { "name": "body_r1" }, "title_label": { "name": "title_r1" }, "priority": 1 },
+    { "customization_spec": {}, "image_label": { "name": "size_1" },   // catch-all
+      "body_label": { "name": "body_r2" }, "title_label": { "name": "title_r2" }, "priority": 2 }
+  ]
+}
+```
+
+- Feed rules use `facebook_positions: ["feed"]`, `instagram_positions:
+  ["stream"]`; a wide size gets `right_hand_column` + `search` (images) or
+  `instream_video` (videos). The catch-all (empty `customization_spec`) goes
+  to the size marked "everything else".
+- **Several texts need labels.** Unlabelled bodies/titles, or a text labelled
+  for one rule only, fail with code 100, subcode 1885878. Each rule names its
+  own `body_label`/`title_label`, and every text carries all of them so every
+  placement rotates every text.
+- Results per size: ad insights with `breakdowns=media_asset` return a row per
+  image/video (also for multi-media items and stack members);
+  `body_asset`/`title_asset` give per-text results.
+- After creating, the route reads back `asset_feed_spec` and warns ("Published
+  — check") if sizes or rules are missing or read-back fails.
+- The publish rename names each size by shape: `AdName_9x16`, `AdName_4x5`.
 
 ## Errors
 
 - Token problems are Graph error codes **190 / 102** (`MetaGraphError`) —
   detect by code, not message text.
-- The wizard turns common errors into plain language
-  (`classifyPublishError` in `src/components/PublishWizard/index.tsx`); the raw
-  envelope (`fbtrace_id`, `error_subcode`, `error_user_msg`, the payload) is
-  in Vercel's logs.
+- Rate limits are codes **4, 17, 32, 613, 80000–80014** (`isMetaRateLimit`).
+- The wizard turns common errors into plain language (`classifyPublishError` in
+  `src/components/PublishWizard/index.tsx`); the raw envelope (`fbtrace_id`,
+  `error_subcode`, `error_user_msg`, the payload) is in your hosting logs.
 - "Required Field Is Missing (link)" → no destination URL on the row.
-
-## How the format changed (2026)
-
-- **Aug 2026:** Ads Manager replaced flexible ads with "uploaded media"
-  groups. `creative_asset_groups_spec` disappeared from reads; stored Flexible
-  ads were rewritten as single-video creatives with DOF text variations. The
-  new groups weren't visible to the API yet. Decision: keep publishing Flexible
-  through the write shim and wait.
-- **Sep 2026:** Meta documented multi-media ads (`media_sourcing_spec`).
-- **Oct 2026:** Ads-Manager ads read back with `media_sourcing_spec`,
-  stacks modelled as `group_id` + `variant_types`. The Multi-Media ad type
-  was added, built to match.
-
-The full multi-media probe write-up is in git history:
-`git show 3aaf617:docs/MULTI_MEDIA_ADS.md`.
 
 ## Probing Meta yourself
 
@@ -226,11 +233,12 @@ node --experimental-strip-types --no-warnings scripts/probe-multi-media.mts <com
 - `campaigns` / `read <campaign id or name>` — read-only.
 - `validate` / `matrix <campaign or ad set id> <page id> <link>` —
   `validate_only`: Meta checks the payload and **creates nothing**.
+- `singles <campaign or ad set id>` — `validate_only` for Single Image /
+  Single Video with 2–3 sizes, including several texts and enhancements.
 - `create …` — creates **one real PAUSED ad** named `*-DELETE-ME` and reads it
   back. Delete it in Ads Manager afterwards.
 
 The token comes from `META_TOKEN`, or `--from-firestore` reads your stored
 token with your `gcloud` login (it is never printed). Tips: with curl, pass
 `-g` or `--data-urlencode` for nested `fields={…}`, or the nested fields
-silently vanish; `?metadata=1` introspection is disabled on ad nodes — find
-fields by trying names and reading the error.
+silently vanish; `?metadata=1` introspection is disabled on ad nodes.

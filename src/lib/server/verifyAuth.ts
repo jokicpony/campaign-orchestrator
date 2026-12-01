@@ -89,6 +89,7 @@ export async function getAuthedUser(request: NextRequest): Promise<AuthedUser | 
 
     try {
         const { payload } = await jwtVerify(authHeader.slice(7), JWKS, {
+            algorithms: ['RS256'],
             issuer: `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`,
             audience: FIREBASE_PROJECT_ID,
         });

@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/server/verifyAuth';
+import { isDriveFileId } from '@/lib/server/ids';
+import { fetchGoogleThumb, isRasterImageBuffer, readResponseBytes } from '@/lib/server/streamBody';
 import { logger, serializeError } from '@/lib/logger';
 import sharp from 'sharp';
 
@@ -7,15 +9,8 @@ const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const TARGET_SIZE = 800; // px on longest edge
 const JPEG_QUALITY = 80;
 const MAX_SOURCE_BYTES = 40 * 1024 * 1024; // reject sources larger than 40 MB
+const MAX_VIDEO_THUMB_BYTES = 10 * 1024 * 1024; // video thumbnails are small rasters
 const MAX_INPUT_PIXELS = 100_000_000; // sharp decompression-bomb guard (~100 MP)
-
-/** True for SVG/XML (`<` after an optional BOM/whitespace) or gzip (.svgz). */
-function looksLikeMarkup(buf: Buffer): boolean {
-    if (buf[0] === 0x1f && buf[1] === 0x8b) return true;
-    let i = buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf ? 3 : 0;
-    while (i < buf.length && i < 1024 && (buf[i] === 0x20 || buf[i] === 0x09 || buf[i] === 0x0a || buf[i] === 0x0d)) i++;
-    return buf[i] === 0x3c;
-}
 
 /**
  * POST /api/thumbnail-resize
@@ -32,13 +27,19 @@ export async function POST(request: NextRequest) {
     if (authed instanceof NextResponse) return authed;
 
     try {
-        const { driveFileId, driveAccessToken, assetType } = await request.json();
+        const body = await request.json().catch(() => null);
+        const driveFileId = typeof body?.driveFileId === 'string' ? body.driveFileId : '';
+        const driveAccessToken = typeof body?.driveAccessToken === 'string' ? body.driveAccessToken : '';
+        const assetType = body?.assetType;
 
         if (!driveFileId || !driveAccessToken) {
             return NextResponse.json(
                 { error: 'driveFileId and driveAccessToken are required' },
                 { status: 400 }
             );
+        }
+        if (!isDriveFileId(driveFileId)) {
+            return NextResponse.json({ error: 'Invalid driveFileId' }, { status: 400 });
         }
 
         let imageBuffer: Buffer;
@@ -49,6 +50,7 @@ export async function POST(request: NextRequest) {
                 `${DRIVE_API_BASE}/files/${driveFileId}?fields=thumbnailLink&supportsAllDrives=true`,
                 {
                     headers: { Authorization: `Bearer ${driveAccessToken}` },
+                    signal: AbortSignal.timeout(15_000),
                 }
             );
 
@@ -59,8 +61,8 @@ export async function POST(request: NextRequest) {
                 );
             }
 
-            const meta = await metaResponse.json();
-            if (!meta.thumbnailLink) {
+            const meta = await metaResponse.json().catch(() => null);
+            if (!meta?.thumbnailLink || typeof meta.thumbnailLink !== 'string') {
                 return NextResponse.json(
                     { error: 'No thumbnail available for this video' },
                     { status: 404 }
@@ -69,51 +71,61 @@ export async function POST(request: NextRequest) {
 
             // Drive thumbnails end with =s220 by default — replace with higher res
             const highResUrl = meta.thumbnailLink.replace(/=s\d+$/, `=s${TARGET_SIZE}`);
-            const thumbResponse = await fetch(highResUrl);
+            const fetched = await fetchGoogleThumb(highResUrl);
+            if ('error' in fetched) {
+                return NextResponse.json({ error: fetched.error }, { status: fetched.status });
+            }
+            const { response: thumbResponse } = fetched;
 
             if (!thumbResponse.ok) {
+                await thumbResponse.body?.cancel().catch(() => {});
                 return NextResponse.json(
                     { error: `Failed to fetch video thumbnail: ${thumbResponse.status}` },
                     { status: 500 }
                 );
             }
 
-            imageBuffer = Buffer.from(await thumbResponse.arrayBuffer());
+            const read = await readResponseBytes(thumbResponse, MAX_VIDEO_THUMB_BYTES);
+            if (!read) {
+                return NextResponse.json({ error: 'Video thumbnail too large' }, { status: 413 });
+            }
+            imageBuffer = read;
         } else {
             // For images, download the full file from Drive
             const driveResponse = await fetch(
                 `${DRIVE_API_BASE}/files/${driveFileId}?alt=media&supportsAllDrives=true`,
                 {
                     headers: { Authorization: `Bearer ${driveAccessToken}` },
+                    signal: AbortSignal.timeout(30_000),
                 }
             );
 
             if (!driveResponse.ok) {
+                await driveResponse.body?.cancel().catch(() => {});
                 return NextResponse.json(
                     { error: `Failed to download from Drive: ${driveResponse.status}` },
                     { status: driveResponse.status }
                 );
             }
 
-            const declaredLength = Number(driveResponse.headers.get('content-length') || 0);
-            if (declaredLength > MAX_SOURCE_BYTES) {
+            const read = await readResponseBytes(driveResponse, MAX_SOURCE_BYTES);
+            if (!read) {
                 return NextResponse.json({ error: 'Source image too large' }, { status: 413 });
             }
-
-            imageBuffer = Buffer.from(await driveResponse.arrayBuffer());
-            if (imageBuffer.byteLength > MAX_SOURCE_BYTES) {
-                return NextResponse.json({ error: 'Source image too large' }, { status: 413 });
-            }
+            imageBuffer = read;
         }
 
-        // Never hand SVG/XML to sharp: librsvg is its most exposed decoder
-        // (CVE-2026-96889), and Meta can't use SVG creative anyway.
-        if (looksLikeMarkup(imageBuffer)) {
-            return NextResponse.json({ error: 'SVG images are not supported' }, { status: 415 });
+        // Only pass verified raster formats to sharp (blocks SVG/XML including
+        // UTF-16 BOM variants and non-image bytes).
+        if (!isRasterImageBuffer(imageBuffer)) {
+            return NextResponse.json({ error: 'Only raster images (JPEG, PNG, GIF, WebP, AVIF/HEIF) are supported' }, { status: 415 });
         }
 
         // Resize with sharp — fit within TARGET_SIZE on longest edge
+        // .rotate() with no angle applies the EXIF orientation, so phone
+        // photos aren't sideways (the output JPEG drops the EXIF tag).
         const resized = await sharp(imageBuffer, { limitInputPixels: MAX_INPUT_PIXELS })
+            .rotate()
             .resize(TARGET_SIZE, TARGET_SIZE, {
                 fit: 'inside',         // Maintain aspect ratio, fit within bounds
                 withoutEnlargement: true, // Don't upscale small images
@@ -133,7 +145,7 @@ export async function POST(request: NextRequest) {
     } catch (error) {
         logger.error('thumbnail', 'Resize error', { error: serializeError(error) });
         return NextResponse.json(
-            { error: 'Failed to resize thumbnail', details: String(error) },
+            { error: 'Failed to resize thumbnail' },
             { status: 500 }
         );
     }

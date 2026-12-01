@@ -316,3 +316,200 @@ export function buildMediaSourcingSpec({
         droppedDuplicates,
     };
 }
+
+// ─── Single Image / Single Video with several sizes ─────────────────────────
+//
+// A single ad can carry up to 3 sizes of one creative (9:16, 4:5, 1:1, wide).
+// Each size goes to the placements it fits, through placement asset
+// customization (explicit rules per placement). Multi-Media ads are
+// unaffected. docs/META_API.md has the payload.
+
+export const SINGLE_MAX_SIZES = 3;
+
+/** Where a size goes. One rule for the row, the wizard and the publish route. */
+export type PlacementSlot = 'all' | 'vertical' | 'feed' | 'feed_default' | 'wide' | 'default';
+
+export const PLACEMENT_LABELS: Record<PlacementSlot, string> = {
+    all: 'All placements',
+    vertical: 'Stories & Reels',
+    feed: 'Feed',
+    feed_default: 'Feed & everything else',
+    wide: 'Wide placements',
+    default: 'Everything else',
+};
+
+export interface SingleSize<T> {
+    asset: T;
+    /** Index in the row's assets */
+    index: number;
+    variant?: VariantType;
+    placement: PlacementSlot;
+}
+
+export interface SkippedSize<T> {
+    asset: T;
+    index: number;
+    reason: string;
+}
+
+/**
+ * The sizes a Single Image / Single Video row publishes, and where each goes.
+ * The first asset always leads. Extras must be the same media type, have a
+ * known size, and be a shape the ad doesn't have yet; at most 3 in all.
+ * Placement: 9:16 → Stories & Reels; 4:5 (else 1:1, else 9:16, else wide)
+ * → Feed, as the team's verticals are cropped with 4:5 in mind; when
+ * both 4:5 and 1:1 are there, 1:1 takes everything else; a wide size that
+ * isn't the feed one → wide placements (right column and search for images,
+ * in-stream for videos). The feed size also covers whatever no rule
+ * names, unless 1:1 does.
+ */
+export function singleAdSizes<T extends StackableAsset>(assets: T[]): {
+    sizes: SingleSize<T>[];
+    skipped: SkippedSize<T>[];
+} {
+    const sizes: SingleSize<T>[] = [];
+    const skipped: SkippedSize<T>[] = [];
+    if (assets.length === 0) return { sizes, skipped };
+
+    const lead = assets[0];
+    const variantOf = (a: T) => variantTypeFor(a.dimensions?.width, a.dimensions?.height);
+    const leadVariant = variantOf(lead);
+    sizes.push({ asset: lead, index: 0, variant: leadVariant, placement: 'all' });
+
+    assets.slice(1).forEach((asset, k) => {
+        const index = k + 1;
+        const variant = variantOf(asset);
+        const skip = (reason: string) => skipped.push({ asset, index, reason });
+        if (asset.type !== lead.type) return skip(`${lead.type === 'image' ? 'images' : 'videos'} only`);
+        if (!leadVariant) return skip(`the first ${lead.type} has no size info`);
+        if (!variant) return skip('no size info');
+        const twin = sizes.find(s => s.variant === variant);
+        if (twin) return skip(`same shape as ${twin.asset.name}`);
+        if (sizes.length >= SINGLE_MAX_SIZES) return skip(`${SINGLE_MAX_SIZES} sizes at most`);
+        sizes.push({ asset, index, variant, placement: 'all' });
+    });
+
+    if (sizes.length > 1) {
+        const has = (v: VariantType) => sizes.some(s => s.variant === v);
+        const feedVariant: VariantType = has('VERTICAL') ? 'VERTICAL'
+            : has('SQUARE') ? 'SQUARE'
+                : has('FULLSCREEN_VERTICAL') ? 'FULLSCREEN_VERTICAL'
+                    : 'HORIZONTAL';
+        const squareTakesRest = feedVariant === 'VERTICAL' && has('SQUARE');
+        for (const size of sizes) {
+            size.placement = size.variant === feedVariant ? (squareTakesRest ? 'feed' : 'feed_default')
+                : size.variant === 'FULLSCREEN_VERTICAL' ? 'vertical'
+                    : size.variant === 'SQUARE' ? 'default'
+                        : 'wide';
+        }
+    }
+    return { sizes, skipped };
+}
+
+/**
+ * The assets an ad actually publishes, in row order: a single ad's sizes
+ * (singleAdSizes), every asset for the other types.
+ */
+export function publishedAssets<T extends StackableAsset>(adType: string | undefined, assets: T[]): T[] {
+    if (adType === 'single_image' || adType === 'single_video') {
+        return singleAdSizes(assets).sizes.map(s => s.asset);
+    }
+    if (adType === 'carousel') {
+        return assets.slice(0, 10);
+    }
+    return assets;
+}
+
+/** Placement positions per slot, for placement asset customization rules */
+const PLACEMENT_POSITIONS: Record<'image' | 'video', Partial<Record<PlacementSlot, Record<string, string[]>>>> = {
+    image: {
+        vertical: {
+            publisher_platforms: ['facebook', 'instagram'],
+            facebook_positions: ['story', 'facebook_reels'],
+            instagram_positions: ['story', 'reels'],
+        },
+        feed: {
+            publisher_platforms: ['facebook', 'instagram'],
+            facebook_positions: ['feed'],
+            instagram_positions: ['stream'],
+        },
+        wide: {
+            publisher_platforms: ['facebook'],
+            facebook_positions: ['right_hand_column', 'search'],
+        },
+    },
+    video: {
+        vertical: {
+            publisher_platforms: ['facebook', 'instagram'],
+            facebook_positions: ['story', 'facebook_reels'],
+            instagram_positions: ['story', 'reels'],
+        },
+        feed: {
+            publisher_platforms: ['facebook', 'instagram'],
+            facebook_positions: ['feed'],
+            instagram_positions: ['stream'],
+        },
+        wide: {
+            publisher_platforms: ['facebook'],
+            facebook_positions: ['instream_video'],
+        },
+    },
+};
+
+export interface PlacementMedia {
+    /** Image hash or video id */
+    id: string;
+    /** Videos only */
+    thumbnailUrl?: string;
+    placement: PlacementSlot;
+}
+
+/**
+ * asset_feed_spec for a Single Image / Single Video with 2–3 sizes:
+ * placement asset customization. One labelled image or video per size, a
+ * rule per named placement, and a catch-all rule (empty customization_spec)
+ * for the size that covers everything else. Up to 5 primary texts and
+ * headlines rotate in every placement: each rule names its own body/title
+ * label and every text carries all of them (Ads Manager's shape). A text
+ * labelled for one rule only, or no labels, is rejected (subcode 1885878);
+ * validate-only probe, 19 Nov 2026.
+ */
+export function buildPlacementSpec(opts: {
+    type: 'image' | 'video';
+    media: PlacementMedia[];
+    primaryTexts: string[];
+    headlines: string[];
+    link: string;
+    callToAction: string;
+}): Record<string, unknown> {
+    const { type, media, primaryTexts, headlines, link, callToAction } = opts;
+    const label = (i: number) => ({ name: `size_${i + 1}` });
+    const labelKey = type === 'image' ? 'image_label' : 'video_label';
+    const rules: Record<string, unknown>[] = [];
+    media.forEach((item, i) => {
+        const positions = PLACEMENT_POSITIONS[type][item.placement];
+        if (positions) rules.push({ customization_spec: positions, [labelKey]: label(i) });
+    });
+    const catchAll = media.findIndex(m => m.placement === 'default' || m.placement === 'feed_default');
+    rules.push({ customization_spec: {}, [labelKey]: label(catchAll >= 0 ? catchAll : 0) });
+    // Rule n shows the texts labelled body_rn / title_rn: all of them
+    const ruleLabels = (kind: 'body' | 'title') => rules.map((_, i) => ({ name: `${kind}_r${i + 1}` }));
+
+    return {
+        ...(type === 'image'
+            ? { images: media.map((item, i) => ({ hash: item.id, adlabels: [label(i)] })) }
+            : { videos: media.map((item, i) => ({ video_id: item.id, thumbnail_url: item.thumbnailUrl, adlabels: [label(i)] })) }),
+        bodies: primaryTexts.slice(0, 5).map(text => ({ text, adlabels: ruleLabels('body') })),
+        titles: headlines.slice(0, 5).map(text => ({ text, adlabels: ruleLabels('title') })),
+        link_urls: [{ website_url: link }],
+        call_to_action_types: [callToAction],
+        ad_formats: [type === 'image' ? 'SINGLE_IMAGE' : 'SINGLE_VIDEO'],
+        optimization_type: 'PLACEMENT',
+        asset_customization_rules: rules.map((rule, i) => ({
+            ...rule,
+            body_label: { name: `body_r${i + 1}` },
+            title_label: { name: `title_r${i + 1}` },
+            priority: i + 1,
+        })),
+    };
+}

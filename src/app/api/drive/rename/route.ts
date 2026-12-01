@@ -5,6 +5,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/server/verifyAuth';
+import { isDriveFileId } from '@/lib/server/ids';
 import { logger, serializeError } from '@/lib/logger';
 
 export async function POST(request: NextRequest) {
@@ -12,10 +13,13 @@ export async function POST(request: NextRequest) {
     if (authed instanceof NextResponse) return authed;
 
     try {
-        const body = await request.json();
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== 'object') {
+            return NextResponse.json({ error: 'Invalid JSON request body' }, { status: 400 });
+        }
         const { googleAccessToken, fileId, newName } = body;
 
-        if (!googleAccessToken) {
+        if (!googleAccessToken || typeof googleAccessToken !== 'string') {
             return NextResponse.json(
                 { error: 'Missing Google access token' },
                 { status: 401 }
@@ -27,6 +31,9 @@ export async function POST(request: NextRequest) {
                 { error: 'fileId and newName are required' },
                 { status: 400 }
             );
+        }
+        if (!isDriveFileId(fileId) || typeof newName !== 'string' || !newName.trim()) {
+            return NextResponse.json({ error: 'Invalid fileId or newName' }, { status: 400 });
         }
 
         logger.info('drive', `Renaming file ${fileId}`, { newName });
@@ -41,15 +48,15 @@ export async function POST(request: NextRequest) {
                     'Authorization': `Bearer ${googleAccessToken}`,
                     'Content-Type': 'application/json',
                 },
-                body: JSON.stringify({ name: newName }),
+                body: JSON.stringify({ name: newName.trim() }),
+                signal: AbortSignal.timeout(15_000),
             }
         );
 
         if (!response.ok) {
-            const errorData = await response.json();
+            const errorData = await response.json().catch(() => ({}));
             logger.error('drive', 'Rename failed', { status: response.status, error: errorData });
 
-            // Check for token expiration
             if (response.status === 401) {
                 return NextResponse.json(
                     { error: 'Google token expired. Please reconnect your account.', code: 'TOKEN_EXPIRED' },
@@ -57,39 +64,37 @@ export async function POST(request: NextRequest) {
                 );
             }
 
-            // 403 usually means insufficient permissions or read-only scope
             if (response.status === 403) {
                 logger.error('drive', '403 Forbidden - likely missing write scope or file is read-only');
                 return NextResponse.json(
                     {
                         error: 'Insufficient permissions to rename file. The file may be read-only or the app needs write access to Google Drive.',
                         code: 'PERMISSION_DENIED',
-                        details: errorData.error?.message
+                        details: errorData.error?.message,
                     },
                     { status: 403 }
                 );
             }
 
             return NextResponse.json(
-                { error: errorData.error?.message || 'Failed to rename file' },
+                { error: errorData.error?.message || `Failed to rename file (${response.status})` },
                 { status: response.status }
             );
         }
 
-        const fileData = await response.json();
+        const fileData = await response.json().catch(() => ({}));
         logger.info('drive', 'File renamed successfully', { name: fileData.name });
 
         return NextResponse.json({
             success: true,
-            fileId: fileData.id,
-            name: fileData.name,
+            fileId: fileData.id ?? fileId,
+            name: fileData.name ?? newName.trim(),
         });
 
     } catch (error) {
         logger.error('drive', 'Rename error', { error: serializeError(error) });
-        const message = error instanceof Error ? error.message : 'Unknown error';
         return NextResponse.json(
-            { error: message },
+            { error: 'Failed to rename file' },
             { status: 500 }
         );
     }

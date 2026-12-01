@@ -1,21 +1,31 @@
 'use client';
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { CheckCircle2, MessageSquare, AlertCircle, ChevronLeft, ChevronRight, Film, Image as ImageIcon, Send, X, Link2, Copy, Check, Grid3X3, ChevronDown, Upload, Square, CheckSquare, CloudOff } from 'lucide-react';
-import { Campaign, AdRow, AdComment, DEFAULT_AD_TYPES, mergeAdTypes, AD_TYPE_COLORS } from '@/types';
+import { CheckCircle2, MessageSquare, AlertCircle, ChevronLeft, ChevronRight, Film, Image as ImageIcon, Send, X, Link2, Copy, Check, Grid3X3, ChevronDown, Upload, Square, CheckSquare, CloudOff, RotateCcw } from 'lucide-react';
+import { Campaign, AdRow, CTA_OPTIONS, DEFAULT_AD_TYPES, GlobalPromptSettings, mergeAdTypes, AD_TYPE_COLORS } from '@/types';
+import { isSingleAdType } from '@/types/ad-types';
 import { useAuth } from '@/components/AuthContext';
 import { CarouselPairingHint } from '@/components/CarouselPairingHint';
 import { MediaStacks } from '@/components/MediaStacks';
+import { SingleSizes } from '@/components/SingleSizes';
 import { shapeLabel } from '@/lib/meta/multiMedia';
-import { PublishWizard, WizardSettings, AdPublishResult } from '@/components/PublishWizard';
+import { safeHttpUrl } from '@/lib/url';
+import { COPY_TYPE } from '@/components/copyType';
+import { AdPreview } from './AdPreview';
+import { PublishWizard, AdPublishResult } from '@/components/PublishWizard';
+import { ReadyBadge } from '@/components/ReadyBadge';
+import { rowIssues } from '@/lib/rowIssues';
+import { ReviewActions } from './ReviewActions';
 
 interface ReviewModeProps {
     campaign: Campaign;
     onUpdateRow: (rowId: string, updates: Partial<AdRow>) => void;
-    globalSettings?: {
-        adTypes?: typeof DEFAULT_AD_TYPES;
-    };
+    /** Several rows in one update; `saveNow` skips the save debounce. */
+    onUpdateRows: (updates: Record<string, Partial<AdRow>>, opts?: { saveNow?: boolean }) => void;
+    globalSettings: GlobalPromptSettings;
+    /** Disable Review keyboard shortcuts while an outer modal (e.g. Settings) is open. */
+    shortcutsDisabled?: boolean;
 }
 
 // Priority sort: builder responded (needs reviewer attention) > pending > reviewed
@@ -29,21 +39,69 @@ function getRowPriority(row: AdRow): number {
     return 1; // Pending/needs changes in middle
 }
 
-export function ReviewMode({ campaign, onUpdateRow, globalSettings }: ReviewModeProps) {
+export function ReviewMode({ campaign, onUpdateRow, onUpdateRows, globalSettings, shortcutsDisabled = false }: ReviewModeProps) {
     const { user, driveAccessToken } = useAuth();
     const [currentIndex, setCurrentIndex] = useState(0);
     const [showOverview, setShowOverview] = useState(false);
     const [selectedRowIds, setSelectedRowIds] = useState<Set<string>>(new Set());
     const [showPublishWizard, setShowPublishWizard] = useState(false);
+    const [wizardIncludeSent, setWizardIncludeSent] = useState(false);
+    const [publishMenuOpen, setPublishMenuOpen] = useState(false);
+    const publishMenuRef = useRef<HTMLDivElement>(null);
+    const advanceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-    // Sort rows by priority
-    const sortedRows = useMemo(() => {
-        return [...campaign.rows].sort((a, b) => getRowPriority(a) - getRowPriority(b));
-    }, [campaign.rows]);
+    // Freeze the priority-sorted row order on mount so approving an ad or
+    // replying to a "Builder replied" comment never immediately re-sorts the
+    // array underneath the reviewer (which used to double-jump/skip ads and
+    // close the feedback popover mid-thread).
+    const [orderedIds, setOrderedIds] = useState<string[]>(() =>
+        [...campaign.rows].sort((a, b) => getRowPriority(a) - getRowPriority(b)).map(r => r.id)
+    );
+    const rows = useMemo(() => {
+        const byId = new Map(campaign.rows.map(r => [r.id, r]));
+        const inOrder = orderedIds.map(id => byId.get(id)).filter((r): r is AdRow => !!r);
+        const seen = new Set(inOrder.map(r => r.id));
+        const additions = campaign.rows.filter(r => !seen.has(r.id));
+        return [...inOrder, ...additions];
+    }, [campaign.rows, orderedIds]);
+    // Keep orderedIds tidy if rows are added/removed externally
+    const rowIdKey = campaign.rows.map(r => r.id).join(',');
+    const [seenRowIdKey, setSeenRowIdKey] = useState(rowIdKey);
+    if (rowIdKey !== seenRowIdKey) {
+        setSeenRowIdKey(rowIdKey);
+        const present = new Set(campaign.rows.map(r => r.id));
+        const kept = orderedIds.filter(id => present.has(id));
+        const keptSet = new Set(kept);
+        const added = campaign.rows.filter(r => !keptSet.has(r.id)).map(r => r.id);
+        setOrderedIds([...kept, ...added]);
+    }
 
-    const rows = sortedRows;
     const totalRows = rows.length;
-    const currentRow = rows[currentIndex];
+    const safeIndex = totalRows > 0 ? Math.min(currentIndex, totalRows - 1) : 0;
+    const currentRow = rows[safeIndex];
+
+    // Close Publish/Republish dropdown on click outside or Escape
+    useEffect(() => {
+        if (!publishMenuOpen) return;
+        const onDown = (e: MouseEvent) => {
+            if (publishMenuRef.current && !publishMenuRef.current.contains(e.target as Node)) {
+                setPublishMenuOpen(false);
+            }
+        };
+        const onKey = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') setPublishMenuOpen(false);
+        };
+        document.addEventListener('mousedown', onDown);
+        document.addEventListener('keydown', onKey);
+        return () => {
+            document.removeEventListener('mousedown', onDown);
+            document.removeEventListener('keydown', onKey);
+        };
+    }, [publishMenuOpen]);
+
+    useEffect(() => () => {
+        if (advanceTimerRef.current) clearTimeout(advanceTimerRef.current);
+    }, []);
 
     // Count review statuses
     const reviewedCount = rows.filter(r => r.reviewStatus === 'reviewed').length;
@@ -78,79 +136,90 @@ export function ReviewMode({ campaign, onUpdateRow, globalSettings }: ReviewMode
         setSelectedRowIds(new Set(reviewedRows.map(r => r.id)));
     }, [reviewedRows]);
 
+    // The header's Publish / Republish actions:
+    const readyRows = useMemo(() => reviewedRows.filter(r => !r.lastPublishedAt), [reviewedRows]);
+    const publishedReviewedRows = useMemo(() => reviewedRows.filter(r => !!r.lastPublishedAt), [reviewedRows]);
+    // Header-launched selections clear when the wizard closes.
+    const [publishingFromHeader, setPublishingFromHeader] = useState(false);
+    const openHeaderWizard = useCallback((targetRows: AdRow[], includeSent: boolean) => {
+        if (targetRows.length === 0) return;
+        setPublishMenuOpen(false);
+        setSelectedRowIds(new Set(targetRows.map(r => r.id)));
+        setWizardIncludeSent(includeSent);
+        setPublishingFromHeader(true);
+        setShowPublishWizard(true);
+    }, []);
+    const publishReady = useCallback(() => {
+        openHeaderWizard(readyRows, false);
+    }, [openHeaderWizard, readyRows]);
+    const closePublishWizard = useCallback(() => {
+        setShowPublishWizard(false);
+        setWizardIncludeSent(false);
+        if (publishingFromHeader) {
+            setSelectedRowIds(new Set());
+            setPublishingFromHeader(false);
+        }
+    }, [publishingFromHeader]);
+
     const clearSelection = useCallback(() => {
         setSelectedRowIds(new Set());
     }, []);
 
-    // Placeholder publish handler (legacy - actual API calls now happen inside PublishWizard)
-    const handlePublish = useCallback(async (
-        settings: WizardSettings,
-        adsToPublish: AdRow[]
-    ): Promise<AdPublishResult[]> => {
-        console.log('handlePublish called (legacy mock):', adsToPublish.map(a => a.id));
-        // Return empty - actual publishing happens in PublishWizard
-        return [];
+    // Called by the wizard once Meta has answered.
+    const handlePublishComplete = useCallback((results: AdPublishResult[]) => {
+        const now = new Date().toISOString();
+        const updates: Record<string, Partial<AdRow>> = {};
+        for (const result of results) {
+            if (result.success) updates[result.rowId] = { lastPublishedAt: now, metaAdId: result.metaAdId };
+        }
+        if (Object.keys(updates).length > 0) onUpdateRows(updates, { saveNow: true });
+    }, [onUpdateRows]);
+
+    // Navigation handlers (cancel any pending auto-advance timer)
+    const cancelAdvance = useCallback(() => {
+        if (advanceTimerRef.current) {
+            clearTimeout(advanceTimerRef.current);
+            advanceTimerRef.current = null;
+        }
     }, []);
 
-    // Called by PublishWizard AFTER successful API publish
-    // IMPORTANT: Batch all row updates into a single onUpdateRow call to avoid race conditions
-    // where sequential calls use stale state and overwrite each other
-    const handlePublishComplete = useCallback((results: AdPublishResult[]) => {
-        console.log('========================================');
-        console.log('handlePublishComplete called with results:', results);
-        const now = new Date().toISOString();
-
-        // Collect all successful updates into a map
-        const rowUpdates: Record<string, { lastPublishedAt: string; metaAdId?: string }> = {};
-        results.forEach(result => {
-            console.log(`Ad ${result.rowId}: success=${result.success}, error=${result.error || 'none'}`);
-            if (result.success) {
-                rowUpdates[result.rowId] = {
-                    lastPublishedAt: now,
-                    metaAdId: result.metaAdId
-                };
-            }
-        });
-
-        // Apply all updates by calling onUpdateRow for each (but sequentially with proper logging)
-        // The real fix would be a batch update function, but for now we iterate
-        Object.entries(rowUpdates).forEach(([rowId, updates]) => {
-            console.log(`Updating row ${rowId} with lastPublishedAt: ${now}`);
-            onUpdateRow(rowId, updates);
-        });
-
-        console.log('========================================');
-    }, [onUpdateRow]);
-
-    // Navigation handlers
     const goToPrev = useCallback(() => {
+        cancelAdvance();
         setCurrentIndex(prev => (prev - 1 + totalRows) % totalRows);
-    }, [totalRows]);
+    }, [totalRows, cancelAdvance]);
 
     const goToNext = useCallback(() => {
+        cancelAdvance();
         setCurrentIndex(prev => (prev + 1) % totalRows);
-    }, [totalRows]);
+    }, [totalRows, cancelAdvance]);
 
-    // Keyboard navigation
+    const anyModalOpen = showPublishWizard || shortcutsDisabled;
+
+    // Keyboard navigation — disabled while modals are open or modifier keys are held
     useEffect(() => {
         const handleKeyDown = (e: KeyboardEvent) => {
+            if (anyModalOpen) return;
+            if (e.metaKey || e.ctrlKey || e.altKey) return;
+            const t = e.target as HTMLElement | null;
+            if (t?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
             if (e.key === 'ArrowLeft') goToPrev();
             if (e.key === 'ArrowRight') goToNext();
         };
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [goToPrev, goToNext]);
+    }, [goToPrev, goToNext, anyModalOpen]);
 
-    // Auto-advance after marking reviewed
+    // Auto-advance cleanly to the actual next ad after approving
     const handleUpdateRow = useCallback((rowId: string, updates: Partial<AdRow>) => {
         onUpdateRow(rowId, updates);
-        // If marking as reviewed, auto-advance after a short delay
-        if (updates.reviewStatus === 'reviewed' && currentIndex < totalRows - 1) {
-            setTimeout(() => {
-                setCurrentIndex(prev => prev + 1);
-            }, 400);
+        if (updates.reviewStatus === 'reviewed' && safeIndex < totalRows - 1) {
+            cancelAdvance();
+            advanceTimerRef.current = setTimeout(() => {
+                advanceTimerRef.current = null;
+                setCurrentIndex(prev => Math.min(prev + 1, totalRows - 1));
+            }, 350);
         }
-    }, [onUpdateRow, currentIndex, totalRows]);
+    }, [onUpdateRow, safeIndex, totalRows, cancelAdvance]);
 
     // Keep index in bounds if rows change (state adjustment during render)
     if (currentIndex >= totalRows && totalRows > 0) {
@@ -163,7 +232,7 @@ export function ReviewMode({ campaign, onUpdateRow, globalSettings }: ReviewMode
                 <div className="text-center">
                     <p className="text-foreground-muted text-lg">No ads to review</p>
                     <p className="text-foreground-subtle text-sm mt-2">
-                        Switch to Build Mode to create ads
+                        Add ads in Build first
                     </p>
                 </div>
             </div>
@@ -173,37 +242,151 @@ export function ReviewMode({ campaign, onUpdateRow, globalSettings }: ReviewMode
     return (
         <div className="flex-1 flex flex-col bg-background overflow-hidden">
             {/* Header */}
-            <div className="flex items-center justify-between px-6 py-3 border-b border-border bg-background-secondary flex-shrink-0">
-                <div className="flex items-center gap-4 text-sm">
+            <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-3 border-b border-border-hover bg-background-secondary flex-shrink-0">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
                     {builderRespondedCount > 0 && (
-                        <span className="flex items-center gap-1.5 text-purple-400">
-                            <MessageSquare className="w-4 h-4" />
-                            {builderRespondedCount} need response
+                        <span className="flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-purple-400/50 bg-purple-500/15 text-purple-200">
+                            <MessageSquare className="w-3.5 h-3.5" />
+                            Builder replied <b className="text-white tabular-nums">{builderRespondedCount}</b>
                         </span>
                     )}
-                    <span className="flex items-center gap-1.5 text-accent-success">
-                        <CheckCircle2 className="w-4 h-4" />
-                        {reviewedCount} reviewed
+                    <span className="flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-border-hover bg-background text-foreground-muted">
+                        To review <b className="text-foreground tabular-nums">{pendingCount}</b>
                     </span>
-                    <span className="text-foreground-muted">
-                        {pendingCount} pending
+                    <span className="flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-emerald-500/45 bg-emerald-500/10 text-emerald-300">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        Reviewed <b className="text-white tabular-nums">{reviewedCount}</b>
                     </span>
                 </div>
-                <div className="flex items-center gap-3">
-                    <button
-                        onClick={() => setShowOverview(!showOverview)}
-                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm transition-colors ${showOverview
-                            ? 'bg-accent-primary text-white'
-                            : 'bg-background-tertiary text-foreground hover:bg-background-secondary'
-                            }`}
-                    >
-                        <Grid3X3 className="w-4 h-4" />
-                        Overview
-                        <ChevronDown className={`w-4 h-4 transition-transform ${showOverview ? 'rotate-180' : ''}`} />
-                    </button>
-                    <span className="text-sm font-medium text-foreground">
-                        Ad {currentIndex + 1} of {totalRows}
-                    </span>
+                <div className="flex items-center gap-3 min-w-0">
+                    <div className="flex items-stretch h-9 min-w-0 max-w-[28rem] rounded-lg border border-border-hover bg-background-tertiary overflow-hidden">
+                        <button
+                            onClick={goToPrev}
+                            disabled={totalRows <= 1}
+                            className="shrink-0 flex items-center gap-1 pl-2 pr-2.5 border-r border-border-hover bg-surface-tertiary text-xs font-medium text-foreground hover:bg-background-secondary disabled:text-foreground-subtle/50 transition-colors"
+                            title="Previous ad (←)"
+                        >
+                            <ChevronLeft className="w-4 h-4" /> Back
+                        </button>
+                        <button
+                            onClick={() => setShowOverview(!showOverview)}
+                            aria-expanded={showOverview}
+                            title="All ads in this campaign"
+                            className={`min-w-0 flex items-center gap-2 px-3 text-xs font-medium transition-colors ${showOverview ? 'bg-background-secondary text-foreground' : 'text-foreground hover:bg-background-secondary'}`}
+                        >
+                            <Grid3X3 className="w-3.5 h-3.5 shrink-0 text-foreground-subtle" />
+                            <span className="truncate">
+                                {String(currentIndex + 1).padStart(2, '0')} · {rows[currentIndex]?.angleName || 'Untitled'}
+                            </span>
+                            <span className="shrink-0 text-foreground-subtle tabular-nums">{currentIndex + 1} of {totalRows}</span>
+                            <ChevronDown className={`w-3.5 h-3.5 shrink-0 transition-transform ${showOverview ? 'rotate-180' : ''}`} />
+                        </button>
+                        <button
+                            onClick={goToNext}
+                            disabled={totalRows <= 1}
+                            className="shrink-0 flex items-center gap-1 pl-2.5 pr-2 border-l border-border-hover bg-surface-tertiary text-xs font-medium text-foreground hover:bg-background-secondary disabled:text-foreground-subtle/50 transition-colors"
+                            title="Next ad (→)"
+                        >
+                            Next <ChevronRight className="w-4 h-4" />
+                        </button>
+                    </div>
+                    {currentRow && (
+                        <ReviewActions
+                            row={currentRow}
+                            onUpdateRow={handleUpdateRow}
+                            userName={user?.displayName || undefined}
+                            shortcutsDisabled={anyModalOpen}
+                        />
+                    )}
+                    {reviewedRows.length > 0 && (
+                        <div ref={publishMenuRef} className="relative flex items-stretch shrink-0">
+                            {readyRows.length > 0 ? (
+                                <>
+                                    <button
+                                        onClick={publishReady}
+                                        title="Publish the reviewed ads that haven't been sent to Meta yet. They go in paused."
+                                        className={`h-9 flex items-center gap-1.5 px-3 text-sm font-semibold text-white bg-gradient-to-r from-cyan-500 to-teal-500 hover:from-cyan-400 hover:to-teal-400 transition-colors ${publishedReviewedRows.length > 0 || reviewedRows.length > 1 ? 'rounded-l-lg' : 'rounded-lg'}`}
+                                    >
+                                        <Upload className="w-4 h-4" />
+                                        Publish {readyRows.length} reviewed
+                                    </button>
+                                    {(publishedReviewedRows.length > 0 || reviewedRows.length > 1) && (
+                                        <button
+                                            onClick={() => setPublishMenuOpen(o => !o)}
+                                            aria-haspopup="menu"
+                                            aria-expanded={publishMenuOpen}
+                                            aria-label="More publish options"
+                                            title="More publish and republish options"
+                                            className="h-9 px-2 rounded-r-lg border-l border-white/25 bg-teal-500 hover:bg-teal-400 text-white transition-colors"
+                                        >
+                                            <ChevronDown className={`w-4 h-4 transition-transform ${publishMenuOpen ? 'rotate-180' : ''}`} />
+                                        </button>
+                                    )}
+                                </>
+                            ) : (
+                                <button
+                                    onClick={() => setPublishMenuOpen(o => !o)}
+                                    aria-haspopup="menu"
+                                    aria-expanded={publishMenuOpen}
+                                    title="All reviewed ads are published — open to republish as new paused ads"
+                                    className="h-9 flex items-center gap-1.5 px-3 rounded-lg border border-cyan-400/50 bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 text-sm font-semibold transition-colors"
+                                >
+                                    <RotateCcw className="w-3.5 h-3.5" />
+                                    Republish
+                                    <ChevronDown className={`w-4 h-4 transition-transform ${publishMenuOpen ? 'rotate-180' : ''}`} />
+                                </button>
+                            )}
+
+                            {publishMenuOpen && (
+                                <div
+                                    role="menu"
+                                    className="absolute right-0 top-full mt-2 z-50 w-72 p-1 rounded-xl border border-border-hover bg-background-secondary shadow-2xl"
+                                >
+                                    {currentRow?.reviewStatus === 'reviewed' && (
+                                        <button
+                                            role="menuitem"
+                                            onClick={() => openHeaderWizard([currentRow], !!currentRow.lastPublishedAt)}
+                                            className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-left text-sm text-foreground hover:bg-background-tertiary transition-colors"
+                                        >
+                                            {currentRow.lastPublishedAt ? (
+                                                <RotateCcw className="w-4 h-4 text-cyan-400 shrink-0" />
+                                            ) : (
+                                                <Upload className="w-4 h-4 text-cyan-400 shrink-0" />
+                                            )}
+                                            <span className="truncate">
+                                                {currentRow.lastPublishedAt ? 'Republish this ad' : 'Publish this ad only'}
+                                            </span>
+                                        </button>
+                                    )}
+                                    {publishedReviewedRows.length > 0 && (
+                                        <button
+                                            role="menuitem"
+                                            onClick={() => openHeaderWizard(reviewedRows, true)}
+                                            className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-left text-sm text-foreground hover:bg-background-tertiary transition-colors"
+                                        >
+                                            <RotateCcw className="w-4 h-4 text-blue-400 shrink-0" />
+                                            <span>
+                                                {readyRows.length > 0
+                                                    ? `Publish all ${reviewedRows.length} reviewed (incl. ${publishedReviewedRows.length} published)`
+                                                    : `Republish all ${reviewedRows.length} reviewed`}
+                                            </span>
+                                        </button>
+                                    )}
+                                    <button
+                                        role="menuitem"
+                                        onClick={() => { setPublishMenuOpen(false); setShowOverview(true); }}
+                                        className="w-full flex items-center gap-2 px-3 py-2 rounded-lg text-left text-sm text-foreground-muted hover:text-foreground hover:bg-background-tertiary transition-colors"
+                                    >
+                                        <Grid3X3 className="w-4 h-4 shrink-0" />
+                                        <span>{readyRows.length > 0 ? 'Pick ads in Overview…' : 'Pick ads to republish…'}</span>
+                                    </button>
+                                    <p className="px-3 py-1.5 text-[11px] text-foreground-subtle border-t border-border/60 mt-1">
+                                        Republishing creates new PAUSED ads in Meta.
+                                    </p>
+                                </div>
+                            )}
+                        </div>
+                    )}
                 </div>
             </div>
 
@@ -378,73 +561,49 @@ export function ReviewMode({ campaign, onUpdateRow, globalSettings }: ReviewMode
                 )}
             </AnimatePresence>
 
-            {/* Carousel Container */}
-            <div className="flex-1 flex items-center justify-center relative overflow-hidden px-4">
-                {/* Left Arrow - Fixed to stay visible during scroll */}
-                <button
-                    onClick={goToPrev}
-                    className="fixed left-6 top-1/2 -translate-y-1/2 z-30 p-4 rounded-full bg-background-secondary border border-border hover:bg-background-tertiary transition-colors shadow-xl"
-                    disabled={totalRows <= 1}
-                >
-                    <ChevronLeft className="w-8 h-8 text-foreground" />
-                </button>
-
+            {/* Carousel Container — scrolls vertically for tall cards while keeping header & dots pinned */}
+            <div className="flex-1 min-h-0 flex items-start xl:items-center justify-center relative overflow-y-auto overflow-x-hidden px-4 py-4">
                 {/* Cards Container */}
-                <div className="flex items-center justify-center w-full max-w-4xl relative">
-                    <AnimatePresence mode="wait">
-                        {/* Previous card (blurred peek) */}
-                        {currentIndex > 0 && (
-                            <motion.div
-                                key={`prev-${rows[currentIndex - 1].id}`}
-                                initial={{ opacity: 0, x: -100 }}
-                                animate={{ opacity: 0.3, x: 0 }}
-                                className="absolute left-0 -translate-x-[85%] scale-75 blur-sm pointer-events-none"
-                            >
-                                <MiniCard row={rows[currentIndex - 1]} />
-                            </motion.div>
-                        )}
+                <div className="flex items-center justify-center w-full max-w-4xl xl:max-w-6xl relative my-auto">
+                    {/* Previous card (blurred peek) */}
+                    {safeIndex > 0 && (
+                        <div
+                            key={`prev-${rows[safeIndex - 1].id}`}
+                            className="absolute left-0 -translate-x-[85%] scale-75 blur-sm opacity-30 pointer-events-none"
+                        >
+                            <MiniCard row={rows[safeIndex - 1]} />
+                        </div>
+                    )}
 
-                        {/* Current card */}
+                    {/* Current card */}
+                    <AnimatePresence mode="wait">
                         <motion.div
                             key={currentRow.id}
-                            initial={{ opacity: 0, scale: 0.9 }}
+                            initial={{ opacity: 0, scale: 0.96 }}
                             animate={{ opacity: 1, scale: 1 }}
-                            exit={{ opacity: 0, scale: 0.9 }}
-                            transition={{ duration: 0.3 }}
-                            className="w-full max-w-2xl"
+                            exit={{ opacity: 0, scale: 0.96 }}
+                            transition={{ duration: 0.2 }}
+                            className="w-full max-w-2xl xl:max-w-5xl"
                         >
                             <ReviewCard
                                 row={currentRow}
-                                index={currentIndex}
-                                onUpdateRow={handleUpdateRow}
-                                userName={user?.displayName || undefined}
+                                index={safeIndex}
                                 globalSettings={globalSettings}
                                 driveAccessToken={driveAccessToken}
                             />
                         </motion.div>
-
-                        {/* Next card (blurred peek) */}
-                        {currentIndex < totalRows - 1 && (
-                            <motion.div
-                                key={`next-${rows[currentIndex + 1].id}`}
-                                initial={{ opacity: 0, x: 100 }}
-                                animate={{ opacity: 0.3, x: 0 }}
-                                className="absolute right-0 translate-x-[85%] scale-75 blur-sm pointer-events-none"
-                            >
-                                <MiniCard row={rows[currentIndex + 1]} />
-                            </motion.div>
-                        )}
                     </AnimatePresence>
-                </div>
 
-                {/* Right Arrow - Fixed to stay visible during scroll */}
-                <button
-                    onClick={goToNext}
-                    className="fixed right-6 top-1/2 -translate-y-1/2 z-30 p-4 rounded-full bg-background-secondary border border-border hover:bg-background-tertiary transition-colors shadow-xl"
-                    disabled={totalRows <= 1}
-                >
-                    <ChevronRight className="w-8 h-8 text-foreground" />
-                </button>
+                    {/* Next card (blurred peek) */}
+                    {safeIndex < totalRows - 1 && (
+                        <div
+                            key={`next-${rows[safeIndex + 1].id}`}
+                            className="absolute right-0 translate-x-[85%] scale-75 blur-sm opacity-30 pointer-events-none"
+                        >
+                            <MiniCard row={rows[safeIndex + 1]} />
+                        </div>
+                    )}
+                </div>
             </div>
 
             {/* Progress dots */}
@@ -475,7 +634,7 @@ export function ReviewMode({ campaign, onUpdateRow, globalSettings }: ReviewMode
 
             {/* Selection Action Bar */}
             <AnimatePresence>
-                {selectedRowIds.size > 0 && (
+                {selectedRowIds.size > 0 && !publishingFromHeader && (
                     <motion.div
                         initial={{ y: 100, opacity: 0 }}
                         animate={{ y: 0, opacity: 1 }}
@@ -505,11 +664,12 @@ export function ReviewMode({ campaign, onUpdateRow, globalSettings }: ReviewMode
             {/* Publish Wizard Modal */}
             <PublishWizard
                 isOpen={showPublishWizard}
-                onClose={() => setShowPublishWizard(false)}
+                onClose={closePublishWizard}
                 selectedAds={selectedAds}
                 campaignName={campaign.name || 'Untitled Campaign'}
                 driveFolderUrl={campaign.brief?.driveFolderUrl}
-                onPublish={handlePublish}
+                globalSettings={globalSettings}
+                defaultIncludeSent={wizardIncludeSent}
                 onPublishComplete={handlePublishComplete}
             />
         </div>
@@ -565,18 +725,16 @@ function MiniCard({ row }: { row: AdRow }) {
 interface ReviewCardProps {
     row: AdRow;
     index: number;
-    onUpdateRow: (rowId: string, updates: Partial<AdRow>) => void;
-    userName?: string;
     globalSettings?: {
         adTypes?: typeof DEFAULT_AD_TYPES;
     };
     driveAccessToken?: string | null;
 }
 
-function ReviewCard({ row, index, onUpdateRow, userName, globalSettings, driveAccessToken }: ReviewCardProps) {
-    const [selectedAssetIndex, setSelectedAssetIndex] = useState(0);
-    const [feedbackText, setFeedbackText] = useState('');
+function ReviewCard({ row, index, globalSettings, driveAccessToken }: ReviewCardProps) {
+    const [rawAssetIndex, setSelectedAssetIndex] = useState(0);
     const [isPlayingVideo, setIsPlayingVideo] = useState(false);
+    const selectedAssetIndex = row.assets.length > 0 ? Math.min(rawAssetIndex, row.assets.length - 1) : 0;
 
     // Reset video playback when switching assets (state adjustment during render)
     const [prevAssetKey, setPrevAssetKey] = useState<string>(`${row.id}:${selectedAssetIndex}`);
@@ -587,7 +745,8 @@ function ReviewCard({ row, index, onUpdateRow, userName, globalSettings, driveAc
     }
 
     const selectedAsset = row.assets[selectedAssetIndex] || row.assets[0];
-    const hasMultipleAssets = row.assets.length > 1;
+    // A single ad's sizes are picked from the Sizes panel instead
+    const hasMultipleAssets = !isSingleAdType(row.adType) && row.assets.length > 1;
 
     // Carousels publish only Primary Text 1 (the message above all cards)
     const filledPrimaryTexts = (row.adType === 'carousel'
@@ -610,33 +769,87 @@ function ReviewCard({ row, index, onUpdateRow, userName, globalSettings, driveAc
     const hasComments = comments.length > 0;
     const lastComment = hasComments ? comments[comments.length - 1] : null;
     const lastCommentFromBuilder = lastComment?.author === 'builder';
+    // The ready check, and the panel look shared by the copy, URL and feedback sections
+    const issues = useMemo(() => rowIssues(row), [row]);
+    const panel = 'rounded-xl border border-border bg-background/50 overflow-hidden';
+    const panelHead = 'flex items-center gap-1.5 px-3 py-2 border-b border-border bg-background-tertiary text-xs font-semibold uppercase tracking-wider';
 
-    const handleToggleReviewed = () => {
-        onUpdateRow(row.id, {
-            reviewStatus: isReviewed ? 'pending' : 'reviewed',
-            approvedAt: isReviewed ? undefined : new Date().toISOString(),
-        });
-    };
-
-    const handleSendFeedback = () => {
-        if (!feedbackText.trim()) return;
-        const newComment: AdComment = {
-            id: crypto.randomUUID(),
-            text: feedbackText.trim(),
-            author: 'reviewer',
-            authorName: userName || 'Reviewer',
-            createdAt: new Date(),
-        };
-        onUpdateRow(row.id, {
-            comments: [...comments, newComment],
-            reviewStatus: 'needs_changes'
-        });
-        setFeedbackText('');
-    };
-
-    const handleClearComments = () => {
-        onUpdateRow(row.id, { comments: [], reviewStatus: 'pending' });
-    };
+    // The media area, shown inside the ad preview
+    const media = (
+        <div className="relative bg-black" style={{ maxHeight: '400px' }}>
+            {selectedAsset ? (
+                isPlayingVideo && selectedAsset.type === 'video' && selectedAsset.driveFileId && driveAccessToken ? (
+                    /* Video player — only shown after user clicks play */
+                    <div className="relative">
+                        <video
+                            key={selectedAsset.driveFileId}
+                            src={`/api/video-proxy?fileId=${selectedAsset.driveFileId}`}
+                            poster={selectedAsset.permanentThumbnailUrl || selectedAsset.cachedThumbnail || selectedAsset.thumbnailUrl}
+                            controls
+                            autoPlay
+                            muted
+                            playsInline
+                            className="w-full object-contain"
+                            style={{ maxHeight: '400px' }}
+                        />
+                        <button
+                            onClick={() => setIsPlayingVideo(false)}
+                            className="absolute top-2 right-2 p-1 rounded-full bg-black/70 hover:bg-black/90 text-white transition-colors z-10"
+                            title="Stop preview"
+                        >
+                            <X className="w-4 h-4" />
+                        </button>
+                    </div>
+                ) : (
+                    /* Thumbnail view — default for all assets */
+                    <div className="relative group">
+                        {(selectedAsset.permanentThumbnailUrl || selectedAsset.cachedThumbnail || selectedAsset.thumbnailUrl) ? (
+                            <img
+                                src={selectedAsset.permanentThumbnailUrl || selectedAsset.cachedThumbnail || selectedAsset.thumbnailUrl}
+                                alt={selectedAsset.name}
+                                className="w-full object-contain"
+                                style={{ maxHeight: '400px' }}
+                            />
+                        ) : selectedAsset.type === 'video' ? (
+                            <div className="flex items-center justify-center" style={{ height: '300px' }}>
+                                <Film className="w-12 h-12 text-foreground-subtle" />
+                            </div>
+                        ) : (
+                            <div className="flex items-center justify-center" style={{ height: '300px' }}>
+                                <ImageIcon className="w-12 h-12 text-foreground-subtle" />
+                            </div>
+                        )}
+                        {/* Play button overlay for videos when Drive is connected */}
+                        {selectedAsset.type === 'video' && selectedAsset.driveFileId && driveAccessToken && (
+                            <button
+                                onClick={() => setIsPlayingVideo(true)}
+                                className="absolute inset-0 flex items-center justify-center bg-black/20 opacity-0 group-hover:opacity-100 transition-opacity"
+                                title="Play video"
+                            >
+                                <div className="w-14 h-14 rounded-full bg-white/90 flex items-center justify-center shadow-lg">
+                                    <Film className="w-7 h-7 text-black" />
+                                </div>
+                            </button>
+                        )}
+                        {/* Amber nudge for videos when Drive is NOT connected */}
+                        {selectedAsset.type === 'video' && selectedAsset.driveFileId && !driveAccessToken && (
+                            <div className="group/nudge absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-amber-500/90 backdrop-blur-sm text-white text-xs font-medium z-[3] cursor-default shadow-lg">
+                                <CloudOff className="w-3.5 h-3.5" />
+                                Connect Drive to preview
+                                <span className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 px-2 py-1 rounded bg-black/90 text-white text-[10px] whitespace-nowrap opacity-0 group-hover/nudge:opacity-100 transition-opacity pointer-events-none">
+                                    Go to Settings → Connections
+                                </span>
+                            </div>
+                        )}
+                    </div>
+                )
+            ) : (
+                <div className="flex items-center justify-center" style={{ height: '200px' }}>
+                    <ImageIcon className="w-12 h-12 text-foreground-subtle" />
+                </div>
+            )}
+        </div>
+    );
 
     return (
         <div
@@ -692,359 +905,228 @@ function ReviewCard({ row, index, onUpdateRow, userName, globalSettings, driveAc
                 </div>
             </div>
 
-            {/* === Zone 2: Clean Viewport === */}
-            <div className="relative bg-black" style={{ maxHeight: '400px' }}>
-                {selectedAsset ? (
-                    isPlayingVideo && selectedAsset.type === 'video' && selectedAsset.driveFileId && driveAccessToken ? (
-                        /* Video player — only shown after user clicks play */
-                        <div className="relative">
-                            <video
-                                key={selectedAsset.driveFileId}
-                                src={`/api/video-proxy?fileId=${selectedAsset.driveFileId}`}
-                                poster={selectedAsset.permanentThumbnailUrl || selectedAsset.cachedThumbnail || selectedAsset.thumbnailUrl}
-                                controls
-                                autoPlay
-                                muted
-                                playsInline
-                                className="w-full object-contain"
-                                style={{ maxHeight: '400px' }}
-                            />
+            {/* The ad as Meta shows it on the left; ad name, every copy option, comments and review on the right */}
+            <div className="xl:grid xl:grid-cols-[minmax(0,26rem)_minmax(0,1fr)]">
+                <div className="p-4 space-y-3 bg-background/60 border-b xl:border-b-0 xl:border-r border-border">
+                    <div className="max-w-md mx-auto xl:max-w-none">
+                        <AdPreview key={row.id} row={row} assetIndex={selectedAssetIndex} media={media} />
+                    </div>
+
+                    {/* Asset (or carousel card) navigation */}
+                    {hasMultipleAssets && (
+                        <div className="flex items-center justify-center gap-1">
                             <button
-                                onClick={() => setIsPlayingVideo(false)}
-                                className="absolute top-2 right-2 p-1 rounded-full bg-black/70 hover:bg-black/90 text-white transition-colors z-10"
-                                title="Stop preview"
+                                onClick={() => setSelectedAssetIndex((prev) => (prev - 1 + row.assets.length) % row.assets.length)}
+                                className="p-1 rounded hover:bg-white/10 transition-colors"
+                                title={isCarouselRow ? 'Previous card' : 'Previous asset'}
+                                aria-label={isCarouselRow ? 'Previous card' : 'Previous asset'}
                             >
-                                <X className="w-4 h-4" />
+                                <ChevronLeft className="w-4 h-4 text-foreground-muted" />
+                            </button>
+                            <span className="text-xs text-foreground-muted tabular-nums min-w-[4rem] text-center">
+                                {isCarouselRow ? 'Card ' : ''}{selectedAssetIndex + 1} / {row.assets.length}
+                            </span>
+                            <button
+                                onClick={() => setSelectedAssetIndex((prev) => (prev + 1) % row.assets.length)}
+                                className="p-1 rounded hover:bg-white/10 transition-colors"
+                                title={isCarouselRow ? 'Next card' : 'Next asset'}
+                                aria-label={isCarouselRow ? 'Next card' : 'Next asset'}
+                            >
+                                <ChevronRight className="w-4 h-4 text-foreground-muted" />
                             </button>
                         </div>
-                    ) : (
-                        /* Thumbnail view — default for all assets */
-                        <div className="relative group">
-                            {(selectedAsset.permanentThumbnailUrl || selectedAsset.cachedThumbnail || selectedAsset.thumbnailUrl) ? (
-                                <img
-                                    src={selectedAsset.permanentThumbnailUrl || selectedAsset.cachedThumbnail || selectedAsset.thumbnailUrl}
-                                    alt={selectedAsset.name}
-                                    className="w-full object-contain"
-                                    style={{ maxHeight: '400px' }}
-                                />
-                            ) : selectedAsset.type === 'video' ? (
-                                <div className="flex items-center justify-center" style={{ height: '300px' }}>
-                                    <Film className="w-12 h-12 text-foreground-subtle" />
-                                </div>
-                            ) : (
-                                <div className="flex items-center justify-center" style={{ height: '300px' }}>
-                                    <ImageIcon className="w-12 h-12 text-foreground-subtle" />
-                                </div>
-                            )}
-                            {/* Play button overlay for videos when Drive is connected */}
-                            {selectedAsset.type === 'video' && selectedAsset.driveFileId && driveAccessToken && (
-                                <button
-                                    onClick={() => setIsPlayingVideo(true)}
-                                    className="absolute inset-0 flex items-center justify-center bg-black/20 opacity-0 group-hover:opacity-100 transition-opacity"
-                                    title="Play video"
-                                >
-                                    <div className="w-14 h-14 rounded-full bg-white/90 flex items-center justify-center shadow-lg">
-                                        <Film className="w-7 h-7 text-black" />
-                                    </div>
-                                </button>
-                            )}
-                            {/* Amber nudge for videos when Drive is NOT connected */}
-                            {selectedAsset.type === 'video' && selectedAsset.driveFileId && !driveAccessToken && (
-                                <div className="group/nudge absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-amber-500/90 backdrop-blur-sm text-white text-xs font-medium z-[3] cursor-default shadow-lg">
-                                    <CloudOff className="w-3.5 h-3.5" />
-                                    Connect Drive to preview
-                                    <span className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 px-2 py-1 rounded bg-black/90 text-white text-[10px] whitespace-nowrap opacity-0 group-hover/nudge:opacity-100 transition-opacity pointer-events-none">
-                                        Go to Settings → Connections
-                                    </span>
-                                </div>
-                            )}
+                    )}
+
+                    {/* Multi-media: stacks decide which shape serves where, so reviewers see them before approving */}
+                    {row.adType === 'multi_media' && row.assets.length > 0 && (
+                        <div className="px-3 py-3 rounded-lg bg-background-tertiary border border-border">
+                            <MediaStacks
+                                assets={row.assets}
+                                size="lg"
+                                selectedIndex={selectedAssetIndex}
+                                onSelect={(i) => { setSelectedAssetIndex(i); setIsPlayingVideo(false); }}
+                            />
                         </div>
-                    )
-                ) : (
-                    <div className="flex items-center justify-center" style={{ height: '200px' }}>
-                        <ImageIcon className="w-12 h-12 text-foreground-subtle" />
-                    </div>
-                )}
-            </div>
+                    )}
 
-            {/* Multi-media: stacks decide which shape serves where, so reviewers see them before approving */}
-            {row.adType === 'multi_media' && row.assets.length > 0 && (
-                <div className="px-4 py-3 bg-background-tertiary border-t border-border">
-                    <MediaStacks
-                        assets={row.assets}
-                        size="lg"
-                        selectedIndex={selectedAssetIndex}
-                        onSelect={(i) => { setSelectedAssetIndex(i); setIsPlayingVideo(false); }}
-                    />
-                </div>
-            )}
+                    {/* Single ads: each size and where it goes */}
+                    {isSingleAdType(row.adType) && row.assets.length > 1 && (
+                        <div className="px-3 py-3 rounded-lg bg-background-tertiary border border-border">
+                            <SingleSizes
+                                assets={row.assets}
+                                size="lg"
+                                selectedIndex={selectedAssetIndex}
+                                onSelect={(i) => { setSelectedAssetIndex(i); setIsPlayingVideo(false); }}
+                            />
+                        </div>
+                    )}
 
-            {/* === Zone 3: Bottom Info Bar === */}
-            <div className="flex items-center justify-between px-4 py-2.5 bg-background-tertiary border-t border-border">
-                {/* Left: Row number + Angle name */}
-                <div className="flex items-center gap-2 min-w-0 flex-1">
-                    <span className="w-7 h-7 flex items-center justify-center rounded-md bg-foreground-subtle/20 text-foreground-muted text-xs font-bold flex-shrink-0">
-                        {String(index + 1).padStart(2, '0')}
-                    </span>
-                    <h3 className="text-sm font-semibold text-foreground truncate">
-                        {row.angleName || 'Untitled'}
-                    </h3>
                 </div>
 
-                {/* Center: Asset arrow navigation */}
-                {hasMultipleAssets && (
-                    <div className="flex items-center gap-1 px-3 flex-shrink-0">
-                        <button
-                            onClick={() => setSelectedAssetIndex((prev) => (prev - 1 + row.assets.length) % row.assets.length)}
-                            className="p-1 rounded hover:bg-white/10 transition-colors"
-                            title="Previous asset"
-                        >
-                            <ChevronLeft className="w-4 h-4 text-foreground-muted" />
-                        </button>
-                        <span className="text-xs text-foreground-muted tabular-nums min-w-[2rem] text-center">
-                            {selectedAssetIndex + 1} / {row.assets.length}
-                        </span>
-                        <button
-                            onClick={() => setSelectedAssetIndex((prev) => (prev + 1) % row.assets.length)}
-                            className="p-1 rounded hover:bg-white/10 transition-colors"
-                            title="Next asset"
-                        >
-                            <ChevronRight className="w-4 h-4 text-foreground-muted" />
-                        </button>
-                    </div>
-                )}
-
-                {/* Right: Status badges — Published supersedes Approved */}
-                <div className="flex items-center gap-1.5 flex-shrink-0">
-                    {row.lastPublishedAt ? (
-                        <span className="group relative flex items-center gap-1 px-2 py-1 rounded-full bg-blue-500/90 text-white text-[11px] font-medium">
-                            <Send className="w-3 h-3" />
-                            Published
-                            <span className="absolute bottom-full right-0 mb-2 px-2 py-1 rounded bg-black/90 text-white text-xs whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none">
-                                Sent to Meta on {new Date(row.lastPublishedAt).toLocaleDateString()}
+                <div className="min-w-0">
+                    {/* === Zone 3: Info Bar === */}
+                    <div className="flex items-center justify-between px-4 py-2.5 bg-background-tertiary border-b border-border">
+                        {/* Left: Row number + Angle name */}
+                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                            <span className="w-7 h-7 flex items-center justify-center rounded-md bg-foreground-subtle/20 text-foreground-muted text-xs font-bold flex-shrink-0">
+                                {String(index + 1).padStart(2, '0')}
                             </span>
-                        </span>
-                    ) : isReviewed ? (
-                        <span className="group relative flex items-center gap-1 px-2 py-1 rounded-full bg-accent-success/90 text-white text-[11px] font-medium">
-                            <CheckCircle2 className="w-3 h-3" />
-                            Approved
-                            {row.approvedAt && (
-                                <span className="absolute bottom-full right-0 mb-2 px-2 py-1 rounded bg-black/90 text-white text-xs whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none">
-                                    Approved on {new Date(row.approvedAt).toLocaleDateString()}
+                            <h3 className="text-sm font-semibold text-foreground truncate">
+                                {row.angleName || 'Untitled'}
+                            </h3>
+                        </div>
+
+                        {/* Right: Status badges — Published supersedes Approved */}
+                        <div className="flex items-center gap-1.5 flex-shrink-0">
+                            {row.lastPublishedAt ? (
+                                <span className="group relative flex items-center gap-1 px-2 py-1 rounded-full bg-blue-500/90 text-white text-[11px] font-medium">
+                                    <Send className="w-3 h-3" />
+                                    Published
+                                    <span className="absolute bottom-full right-0 mb-2 px-2 py-1 rounded bg-black/90 text-white text-xs whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none">
+                                        Sent to Meta on {new Date(row.lastPublishedAt).toLocaleDateString()}
+                                    </span>
+                                </span>
+                            ) : isReviewed ? (
+                                <span className="group relative flex items-center gap-1 px-2 py-1 rounded-full bg-accent-success/90 text-white text-[11px] font-medium">
+                                    <CheckCircle2 className="w-3 h-3" />
+                                    Approved
+                                    {row.approvedAt && (
+                                        <span className="absolute bottom-full right-0 mb-2 px-2 py-1 rounded bg-black/90 text-white text-xs whitespace-nowrap opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none">
+                                            Approved on {new Date(row.approvedAt).toLocaleDateString()}
+                                        </span>
+                                    )}
+                                </span>
+                            ) : null}
+                            {lastCommentFromBuilder && !isReviewed && (
+                                <span className="flex items-center gap-1 px-2 py-1 rounded-full bg-purple-500/90 text-white text-[11px] font-medium animate-pulse">
+                                    <MessageSquare className="w-3 h-3" />
+                                    Response
                                 </span>
                             )}
-                        </span>
-                    ) : null}
-                    {lastCommentFromBuilder && !isReviewed && (
-                        <span className="flex items-center gap-1 px-2 py-1 rounded-full bg-purple-500/90 text-white text-[11px] font-medium animate-pulse">
-                            <MessageSquare className="w-3 h-3" />
-                            Response
-                        </span>
-                    )}
-                    {needsChanges && !lastCommentFromBuilder && (
-                        <span className="flex items-center gap-1 px-2 py-1 rounded-full bg-amber-500/90 text-white text-[11px] font-medium">
-                            <AlertCircle className="w-3 h-3" />
-                            Changes
-                        </span>
-                    )}
-                </div>
-            </div>
+                            {needsChanges && !lastCommentFromBuilder && (
+                                <span className="flex items-center gap-1 px-2 py-1 rounded-full bg-amber-500/90 text-white text-[11px] font-medium">
+                                    <AlertCircle className="w-3 h-3" />
+                                    Changes
+                                </span>
+                            )}
+                            <ReadyBadge issues={issues} size="sm" />
+                        </div>
+                    </div>
 
-            {/* Generated Ad Name - for reviewer verification */}
-            <div className={`px-5 py-3 border-b ${row.generatedAdName
-                ? 'bg-background-tertiary/50 border-border/50'
-                : 'bg-rose-500/10 border-rose-500/30'}`}
-            >
-                <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2">
-                        <span className="text-xs font-semibold text-foreground-subtle uppercase tracking-wider">
-                            Ad Name
+                    {/* Generated Ad Name - for reviewer verification */}
+                    <div className="px-4 py-2 border-b border-border flex items-center gap-2 min-w-0 text-xs">
+                        <span className="shrink-0 text-foreground-subtle">Ad name</span>
+                        <span
+                            title={row.generatedAdName || undefined}
+                            className={`truncate flex-1 min-w-0 ${row.generatedAdName ? 'font-mono text-foreground' : 'italic text-amber-300'}`}
+                        >
+                            {row.generatedAdName || 'Not named yet'}
                         </span>
-                        {!row.generatedAdName && (
-                            <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-rose-500/20 text-rose-400 border border-rose-500/30">
-                                Missing
+                        {row.generatedAdName && <CopyButton text={row.generatedAdName} />}
+                    </div>
+
+                    {/* Destination URL + CTA — top-of-card QC bar above copy options */}
+                    <div className="px-4 py-2.5 border-b border-border bg-background-tertiary/40 flex flex-wrap items-center justify-between gap-3 text-xs">
+                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                            <Link2 className="w-3.5 h-3.5 shrink-0 text-foreground-subtle" />
+                            <span className="shrink-0 text-foreground-subtle uppercase tracking-wider font-semibold text-[10px]">URL</span>
+                            {(() => {
+                                const rawUrl = row.slots.destinationUrl?.trim();
+                                const validUrl = safeHttpUrl(rawUrl);
+                                if (validUrl) {
+                                    return (
+                                        <>
+                                            <a
+                                                href={validUrl}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                title={validUrl}
+                                                className="text-sm text-accent-primary hover:underline truncate min-w-0"
+                                            >
+                                                {rawUrl}
+                                            </a>
+                                            <CopyButton text={validUrl} />
+                                        </>
+                                    );
+                                }
+                                if (rawUrl) {
+                                    return (
+                                        <span className="text-amber-300 font-medium truncate" title={rawUrl}>
+                                            Invalid URL ({rawUrl})
+                                        </span>
+                                    );
+                                }
+                                return <span className="text-amber-300 italic font-medium">Missing destination URL</span>;
+                            })()}
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                            <span className="text-foreground-subtle uppercase tracking-wider font-semibold text-[10px]">CTA</span>
+                            <span className="px-2.5 py-0.5 rounded-full border border-cyan-500/40 bg-cyan-500/15 text-cyan-200 text-xs font-semibold">
+                                {CTA_OPTIONS.find(c => c.id === (row.callToAction || 'LEARN_MORE'))?.label || 'Learn More'}
                             </span>
-                        )}
-                    </div>
-                </div>
-                <p className={`mt-1 font-mono text-sm ${row.generatedAdName
-                    ? 'text-foreground'
-                    : 'text-foreground-muted italic'}`}
-                >
-                    {row.generatedAdName || 'No ad name set by builder'}
-                </p>
-            </div>
-
-            {/* Copy Section */}
-            <div className="p-5 space-y-4">
-                {/* Two column layout for copy */}
-                <div className="grid grid-cols-2 gap-4">
-                    {/* Primary Texts */}
-                    <div>
-                        <h4 className="text-xs font-semibold text-foreground-subtle uppercase tracking-wider mb-2">
-                            Primary Text ({filledPrimaryTexts.length})
-                        </h4>
-                        <div className="space-y-2">
-                            {filledPrimaryTexts.length > 0 ? (
-                                filledPrimaryTexts.map((slot, idx) => (
-                                    <div
-                                        key={idx}
-                                        className="p-2 rounded-lg bg-background-tertiary/50 border border-border/50"
-                                    >
-                                        <span className="text-xs text-foreground-muted font-medium">{idx + 1}.</span>
-                                        <p className="text-sm text-foreground leading-relaxed mt-0.5">
-                                            {slot?.isCustomized ? slot.localText : slot?.masterItem.text}
-                                        </p>
-                                    </div>
-                                ))
-                            ) : (
-                                <p className="text-xs text-foreground-muted italic">No primary texts</p>
-                            )}
                         </div>
                     </div>
 
-                    {/* Headlines */}
-                    <div>
-                        <h4 className="text-xs font-semibold text-foreground-subtle uppercase tracking-wider mb-2">
-                            Headlines ({filledHeadlineCount})
-                        </h4>
-                        <div className="space-y-2">
-                            {displayHeadlines.length > 0 ? (
-                                displayHeadlines.map((slot, idx) => (
-                                    <div
-                                        key={idx}
-                                        className="p-2 rounded-lg bg-background-tertiary/50 border border-border/50"
-                                    >
-                                        <span className="text-xs text-foreground-muted font-medium">
-                                            {isCarouselRow ? `Card ${idx + 1}.` : `${idx + 1}.`}
-                                        </span>
-                                        {slot ? (
-                                            <p className="text-sm text-foreground font-medium mt-0.5">
-                                                {slot.isCustomized ? slot.localText : slot.masterItem.text}
-                                            </p>
-                                        ) : (
-                                            <p className="text-sm text-foreground-muted italic mt-0.5">No headline</p>
-                                        )}
-                                    </div>
-                                ))
-                            ) : (
-                                <p className="text-xs text-foreground-muted italic">No headlines</p>
-                            )}
-                        </div>
-                    </div>
-                </div>
-
-                {/* Destination URL */}
-                {row.slots.destinationUrl && (
-                    <div className="pt-3 border-t border-border">
-                        <h4 className="text-xs font-semibold text-foreground-subtle uppercase tracking-wider mb-2 flex items-center gap-1.5">
-                            <Link2 className="w-3 h-3" />
-                            Destination URL
-                        </h4>
-                        <div className="flex items-center gap-1.5">
-                            <a
-                                href={row.slots.destinationUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="text-sm text-accent-primary hover:underline truncate"
-                            >
-                                {row.slots.destinationUrl}
-                            </a>
-                            <CopyButton text={row.slots.destinationUrl} />
-                        </div>
-                    </div>
-                )}
-
-                {/* Comment Thread Section */}
-                <div className="pt-3 border-t border-border">
-                    <h4 className="text-xs font-semibold text-foreground-subtle uppercase tracking-wider mb-2 flex items-center gap-1.5">
-                        <MessageSquare className="w-3 h-3" />
-                        Comments {hasComments && `(${comments.length})`}
-                    </h4>
-                    {/* Existing comments */}
-                    {hasComments && (
-                        <div className="space-y-2 mb-3">
-                            {comments.map((comment) => (
-                                <div
-                                    key={comment.id}
-                                    className={`p-3 rounded-lg text-sm ${comment.author === 'builder'
-                                        ? 'bg-accent-primary/10 border border-accent-primary/30'
-                                        : 'bg-amber-500/10 border border-amber-500/30'
-                                        }`}
-                                >
-                                    <div className="flex items-center gap-2 mb-1">
-                                        <span className={`font-medium ${comment.author === 'builder' ? 'text-accent-primary' : 'text-amber-500'
-                                            }`}>
-                                            {comment.authorName || (comment.author === 'builder' ? 'Builder' : 'Reviewer')}
-                                        </span>
-                                        <span className="text-xs text-foreground-subtle">
-                                            {new Date(comment.createdAt).toLocaleDateString()}
-                                        </span>
-                                    </div>
-                                    <p className="text-foreground">{comment.text}</p>
+                    {/* Copy Section */}
+                    <div className="p-5 space-y-4">
+                        {/* Two column layout for copy */}
+                        <div className="grid grid-cols-2 gap-4">
+                            {/* Primary Texts */}
+                            <div className={panel}>
+                                <h4 className={`${panelHead} ${COPY_TYPE.primary_text.text}`}>
+                                    Primary Text <span className="ml-auto text-foreground-subtle tabular-nums">{filledPrimaryTexts.length}</span>
+                                </h4>
+                                <div className="space-y-2 p-3">
+                                    {filledPrimaryTexts.length > 0 ? (
+                                        filledPrimaryTexts.map((slot, idx) => (
+                                            <div
+                                                key={idx}
+                                                className={`p-2 rounded-lg bg-background-tertiary/50 border ${COPY_TYPE.primary_text.border}`}
+                                            >
+                                                <span className="text-xs text-foreground-muted font-medium">{idx + 1}.</span>
+                                                <p className="text-sm text-foreground leading-relaxed mt-0.5 whitespace-pre-wrap">
+                                                    {slot?.isCustomized ? slot.localText : slot?.masterItem.text}
+                                                </p>
+                                            </div>
+                                        ))
+                                    ) : (
+                                        <p className="text-xs text-foreground-muted italic">No primary texts</p>
+                                    )}
                                 </div>
-                            ))}
-                        </div>
-                    )}
+                            </div>
 
-                    {/* Add feedback input - always visible, inline style like Build Mode */}
-                    <div className="flex gap-2">
-                        <input
-                            type="text"
-                            value={feedbackText}
-                            onChange={(e) => setFeedbackText(e.target.value)}
-                            onKeyDown={(e) => e.key === 'Enter' && handleSendFeedback()}
-                            placeholder="Add feedback for builder..."
-                            className="flex-1 px-3 py-2 text-sm bg-background border border-border rounded-lg focus:outline-none focus:border-amber-500"
-                        />
-                        <button
-                            onClick={handleSendFeedback}
-                            disabled={!feedbackText.trim()}
-                            className="px-3 py-2 rounded-lg bg-amber-500 text-black disabled:opacity-50 hover:bg-amber-400 transition-colors"
-                        >
-                            <Send className="w-4 h-4" />
-                        </button>
+                            {/* Headlines */}
+                            <div className={panel}>
+                                <h4 className={`${panelHead} ${COPY_TYPE.headline.text}`}>
+                                    Headlines <span className="ml-auto text-foreground-subtle tabular-nums">{filledHeadlineCount}</span>
+                                </h4>
+                                <div className="space-y-2 p-3">
+                                    {displayHeadlines.length > 0 ? (
+                                        displayHeadlines.map((slot, idx) => (
+                                            <div
+                                                key={idx}
+                                                className={`p-2 rounded-lg bg-background-tertiary/50 border ${COPY_TYPE.headline.border}`}
+                                            >
+                                                <span className="text-xs text-foreground-muted font-medium">
+                                                    {isCarouselRow ? `Card ${idx + 1}.` : `${idx + 1}.`}
+                                                </span>
+                                                {slot ? (
+                                                    <p className="text-sm text-foreground font-medium mt-0.5">
+                                                        {slot.isCustomized ? slot.localText : slot.masterItem.text}
+                                                    </p>
+                                                ) : (
+                                                    <p className="text-sm text-foreground-muted italic mt-0.5">No headline</p>
+                                                )}
+                                            </div>
+                                        ))
+                                    ) : (
+                                        <p className="text-xs text-foreground-muted italic">No headlines</p>
+                                    )}
+                                </div>
+                            </div>
+                        </div>
+
                     </div>
-                    {hasComments && (
-                        <button
-                            onClick={handleClearComments}
-                            className="text-xs text-foreground-subtle hover:text-foreground mt-2"
-                        >
-                            Clear All Comments
-                        </button>
-                    )}
-                </div>
-
-                {/* Actions */}
-                <div className="flex items-center gap-3 pt-3 border-t border-border">
-                    {row.lastPublishedAt && isReviewed ? (
-                        /* Published + still reviewed → static badge */
-                        <div className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg bg-blue-500 text-white">
-                            <Send className="w-4 h-4" />
-                            Published ✓
-                        </div>
-                    ) : row.lastPublishedAt && !isReviewed ? (
-                        /* Published but pulled out of review (comments/changes) → re-approvable */
-                        <button
-                            onClick={handleToggleReviewed}
-                            className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg bg-blue-500/20 text-blue-300 border border-blue-500/40 hover:bg-blue-500/30 transition-colors"
-                        >
-                            <CheckCircle2 className="w-4 h-4" />
-                            Re-approve for Publish
-                        </button>
-                    ) : (
-                        /* Never published → standard review toggle */
-                        <button
-                            onClick={handleToggleReviewed}
-                            className={`flex-1 flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium rounded-lg transition-colors ${isReviewed
-                                ? 'bg-accent-success text-white'
-                                : 'bg-background-tertiary text-foreground hover:bg-accent-success/20'
-                                }`}
-                        >
-                            <CheckCircle2 className="w-4 h-4" />
-                            {isReviewed ? 'Reviewed ✓' : 'Mark Reviewed'}
-                        </button>
-                    )}
                 </div>
             </div>
         </div>

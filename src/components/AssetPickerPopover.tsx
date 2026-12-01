@@ -1,6 +1,7 @@
 'use client';
 
-import React, { useState, useCallback, useRef, useEffect, useMemo } from 'react';
+import React, { useState, useCallback, useRef, useEffect, useLayoutEffect, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import { X, Image as ImageIcon, Video, ImageOff, Loader2 } from 'lucide-react';
 import { Asset } from '@/types';
@@ -22,7 +23,7 @@ interface AssetPickerPopoverProps {
 
 /**
  * Simplified asset picker popover that shows pre-loaded assets.
- * Folder config is now handled at the campaign level via DriveFolderConfig.
+ * The campaign's Drive folder is chosen in the Assets tab (AssetLibrary).
  */
 export function AssetPickerPopover({
     isOpen,
@@ -35,9 +36,9 @@ export function AssetPickerPopover({
     hasFolderConfigured = false,
     isLoading = false,
 }: AssetPickerPopoverProps) {
+    const anchorRef = useRef<HTMLSpanElement>(null);
     const popoverRef = useRef<HTMLDivElement>(null);
-
-
+    const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
 
     const [selectedIds, setSelectedIds] = useState<Set<string>>(
         new Set(currentAssets.map(a => a.id))
@@ -51,17 +52,51 @@ export function AssetPickerPopover({
         setSelectedIds(new Set(currentAssets.map(a => a.id)));
     }
 
-    // Close on click outside
+    // Position the portaled popover beside its anchor container, clamped to the viewport
+    // so Focus Mode's narrow overflow-hidden pane never clips it.
+    useLayoutEffect(() => {
+        if (!isOpen) return;
+        const POPOVER_W = 520;
+        const POPOVER_H = 440;
+        const MARGIN = 12;
+        const update = () => {
+            const parent = anchorRef.current?.parentElement;
+            if (!parent) return;
+            const rect = parent.getBoundingClientRect();
+            const preferredLeft = rect.right + 8;
+            const left = Math.max(MARGIN, Math.min(preferredLeft, window.innerWidth - POPOVER_W - MARGIN));
+            const top = Math.max(MARGIN, Math.min(rect.top, window.innerHeight - POPOVER_H - MARGIN));
+            setCoords({ top, left });
+        };
+        update();
+        window.addEventListener('resize', update);
+        window.addEventListener('scroll', update, true);
+        return () => {
+            window.removeEventListener('resize', update);
+            window.removeEventListener('scroll', update, true);
+        };
+    }, [isOpen]);
+
+    // Close on click outside or Escape
     useEffect(() => {
+        if (!isOpen) return;
         function handleClickOutside(event: MouseEvent) {
             if (popoverRef.current && !popoverRef.current.contains(event.target as Node)) {
                 onClose();
             }
         }
-        if (isOpen) {
-            document.addEventListener('mousedown', handleClickOutside);
+        function handleKeyDown(event: KeyboardEvent) {
+            if (event.key === 'Escape') {
+                event.stopPropagation();
+                onClose();
+            }
         }
-        return () => document.removeEventListener('mousedown', handleClickOutside);
+        document.addEventListener('mousedown', handleClickOutside);
+        document.addEventListener('keydown', handleKeyDown);
+        return () => {
+            document.removeEventListener('mousedown', handleClickOutside);
+            document.removeEventListener('keydown', handleKeyDown);
+        };
     }, [isOpen, onClose]);
 
     // Sort assets: unused first, then by use count (ascending)
@@ -79,7 +114,8 @@ export function AssetPickerPopover({
             if (updated.has(asset.id)) {
                 updated.delete(asset.id);
             } else {
-                // Check if limit reached
+                // A one-asset type swaps its pick; others stop at the limit
+                if (maxSelection === 1) return new Set([asset.id]);
                 if (maxSelection && updated.size >= maxSelection) {
                     return prev; // Block selection
                 }
@@ -104,21 +140,20 @@ export function AssetPickerPopover({
     }, [cachedAssets, currentAssets, selectedIds, onSelectAssets, onClose]);
 
     const hasAssets = cachedAssets.length > 0;
-
-    if (!isOpen) return null;
-
     const isAtLimit = maxSelection && selectedIds.size >= maxSelection;
 
-    return (
+    const popover = (
         <AnimatePresence>
-            <motion.div
-                ref={popoverRef}
-                initial={{ opacity: 0, scale: 0.95, y: -10 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 0.95, y: -10 }}
-                transition={{ duration: 0.15 }}
-                className="absolute left-full top-0 ml-2 w-[520px] bg-surface-secondary border border-white/10 rounded-xl shadow-2xl z-[100] overflow-hidden"
-            >
+            {isOpen && coords && (
+                <motion.div
+                    ref={popoverRef}
+                    initial={{ opacity: 0, scale: 0.95, y: -10 }}
+                    animate={{ opacity: 1, scale: 1, y: 0 }}
+                    exit={{ opacity: 0, scale: 0.95, y: -10 }}
+                    transition={{ duration: 0.15 }}
+                    style={{ top: coords.top, left: coords.left }}
+                    className="fixed w-[520px] max-w-[calc(100vw-24px)] bg-surface-secondary border border-white/10 rounded-xl shadow-2xl z-[100] overflow-hidden"
+                >
                 {/* Header */}
                 <div className="flex items-center justify-between px-4 py-3 border-b border-white/5">
                     <div className="flex flex-col">
@@ -269,6 +304,14 @@ export function AssetPickerPopover({
                     </div>
                 )}
             </motion.div>
+            )}
         </AnimatePresence>
+    );
+
+    return (
+        <>
+            <span ref={anchorRef} className="hidden" aria-hidden="true" />
+            {typeof document !== 'undefined' ? createPortal(popover, document.body) : null}
+        </>
     );
 }

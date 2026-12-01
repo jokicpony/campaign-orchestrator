@@ -5,13 +5,18 @@
 import assert from 'node:assert/strict';
 import {
     buildMediaSourcingSpec,
+    buildPlacementSpec,
     buildStacks,
+    publishedAssets,
+    SINGLE_MAX_SIZES,
+    singleAdSizes,
     looseStackKey,
     normalizeMediaItems,
     stackKey,
     variantTypeFor,
     type StackableAsset,
 } from '../src/lib/meta/multiMedia.ts';
+import { retireFlexible, SINGLE_MAX_ASSETS, STANDARDIZED_AD_TYPES } from '../src/types/ad-types.ts';
 
 const sq = { width: 1080, height: 1080 };
 const tall = { width: 1080, height: 1920 };
@@ -88,5 +93,92 @@ assert.equal(videos[0].group_id, undefined);
 assert.equal(built.items[0].hash, 'a'); // primary preserved
 assert.equal(built.groupCount, 2);
 assert.equal(built.droppedDuplicates, 1);
+
+// Flexible was retired: saved rows open as Multi-Media, and it isn't offered
+assert.equal(retireFlexible({ id: 'r', adType: 'flexible' }).adType, 'multi_media');
+assert.equal(retireFlexible({ id: 'r', adType: 'carousel' }).adType, 'carousel');
+const untyped = { id: 'r' };
+assert.equal(retireFlexible(untyped), untyped);
+assert.ok(!STANDARDIZED_AD_TYPES.some(t => (t.id as string) === 'flexible'));
+
+// Single Image / Single Video sizes: one per shape, up to 3, first leads
+const placements = (assets: StackableAsset[]) => singleAdSizes(assets).sizes.map(s => `${s.asset.name}:${s.placement}`);
+assert.equal(SINGLE_MAX_SIZES, SINGLE_MAX_ASSETS);
+assert.ok(STANDARDIZED_AD_TYPES.filter(t => t.id.startsWith('single_')).every(t => t.maxAssets === SINGLE_MAX_SIZES));
+assert.deepEqual(placements([img('A', fourFive)]), ['A:all']);
+assert.deepEqual(placements([img('A', fourFive), img('B', tall)]), ['A:feed_default', 'B:vertical']);
+assert.deepEqual(placements([img('A', sq), img('B', tall)]), ['A:feed_default', 'B:vertical']);
+assert.deepEqual(placements([img('A', tall), img('B', fourFive), img('C', sq)]), ['A:vertical', 'B:feed', 'C:default']);
+// 9:16 is the feed fallback before wide
+assert.deepEqual(placements([img('A', tall), img('B', wide)]), ['A:feed_default', 'B:wide']);
+assert.deepEqual(placements([img('A', fourFive), img('B', wide)]), ['A:feed_default', 'B:wide']);
+{
+    const { sizes, skipped } = singleAdSizes([img('A', sq), img('B', sq), vid('C', tall), img('D'), img('E', tall), img('F', fourFive), img('G', wide)]);
+    assert.deepEqual(sizes.map(s => s.asset.name), ['A', 'E', 'F']);
+    assert.deepEqual(skipped.map(s => `${s.asset.name}:${s.reason}`), [
+        'B:same shape as A', 'C:images only', 'D:no size info', 'G:3 sizes at most',
+    ]);
+}
+// A lead without size info publishes alone
+assert.deepEqual(singleAdSizes([img('A'), img('B', tall)]).sizes.map(s => s.asset.name), ['A']);
+// publishedAssets: single ads publish their sizes, others everything
+assert.deepEqual(publishedAssets('single_image', [img('A', sq), img('B', sq), img('C', tall)]).map(a => a.name), ['A', 'C']);
+assert.equal(publishedAssets('multi_media', [img('A', sq), img('B', sq)]).length, 2);
+
+// Placement rules for a sized single ad: a rule per named placement, then a catch-all
+type Rule = { customization_spec: Record<string, string[]>; video_label?: { name: string }; image_label?: { name: string }; priority: number };
+type Spec = {
+    optimization_type: string; ad_formats: string[]; call_to_action_types: string[]; bodies: unknown[];
+    videos?: Array<{ video_id: string; thumbnail_url: string; adlabels: Array<{ name: string }> }>;
+    images?: Array<{ hash: string; adlabels: Array<{ name: string }> }>;
+    asset_customization_rules: Rule[];
+};
+{
+    const spec = buildPlacementSpec({
+        type: 'video',
+        media: [
+            { id: '1', thumbnailUrl: 't1', placement: 'vertical' },
+            { id: '2', thumbnailUrl: 't2', placement: 'feed' },
+            { id: '3', thumbnailUrl: 't3', placement: 'default' },
+        ],
+        primaryTexts: ['p1', 'p2'], headlines: ['h1'], link: 'https://x.test', callToAction: 'SHOP_NOW',
+    }) as unknown as Spec;
+    assert.equal(spec.optimization_type, 'PLACEMENT');
+    assert.deepEqual(spec.ad_formats, ['SINGLE_VIDEO']);
+    assert.deepEqual(spec.videos!.map(v => v.adlabels[0].name), ['size_1', 'size_2', 'size_3']);
+    assert.equal(spec.videos![0].thumbnail_url, 't1');
+    const rules = spec.asset_customization_rules;
+    assert.equal(rules.length, 3);
+    assert.deepEqual(rules[0].customization_spec.instagram_positions, ['story', 'reels']);
+    assert.equal(rules[0].video_label!.name, 'size_1');
+    assert.deepEqual(rules[1].customization_spec.facebook_positions, ['feed']);
+    assert.deepEqual(rules[2].customization_spec, {});
+    assert.equal(rules[2].video_label!.name, 'size_3');
+    assert.deepEqual(rules.map(r => r.priority), [1, 2, 3]);
+    // Every text carries every rule's label; each rule names its own (Ads Manager's shape)
+    const bodies = spec.bodies as Array<{ text: string; adlabels: Array<{ name: string }> }>;
+    assert.deepEqual(bodies.map(b => b.text), ['p1', 'p2']);
+    for (const b of bodies) assert.deepEqual(b.adlabels.map(l => l.name), ['body_r1', 'body_r2', 'body_r3']);
+    const r = rules as unknown as Array<{ body_label: { name: string }; title_label: { name: string } }>;
+    assert.deepEqual(r.map(x => x.body_label.name), ['body_r1', 'body_r2', 'body_r3']);
+    assert.deepEqual(r.map(x => x.title_label.name), ['title_r1', 'title_r2', 'title_r3']);
+    assert.deepEqual(spec.call_to_action_types, ['SHOP_NOW']);
+}
+{
+    // Images: two sizes, the feed size is also the catch-all
+    const spec = buildPlacementSpec({
+        type: 'image',
+        media: [{ id: 'h1', placement: 'feed_default' }, { id: 'h2', placement: 'vertical' }],
+        primaryTexts: ['p'], headlines: ['h'], link: 'l', callToAction: 'LEARN_MORE',
+    }) as unknown as Spec;
+    assert.deepEqual(spec.ad_formats, ['SINGLE_IMAGE']);
+    assert.deepEqual(spec.images!.map(i => i.hash), ['h1', 'h2']);
+    assert.equal(spec.videos, undefined);
+    const rules = spec.asset_customization_rules;
+    assert.equal(rules.length, 2);
+    assert.equal(rules[0].image_label!.name, 'size_2');
+    assert.deepEqual(rules[1].customization_spec, {});
+    assert.equal(rules[1].image_label!.name, 'size_1');
+}
 
 console.log('multi-media checks passed');

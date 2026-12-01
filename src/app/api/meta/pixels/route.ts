@@ -5,6 +5,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/server/verifyAuth';
+import { isMetaId } from '@/lib/server/ids';
 import { requireMetaToken } from '@/lib/server/metaAuth';
 import { logger, serializeError } from '@/lib/logger';
 
@@ -18,13 +19,13 @@ export async function POST(request: NextRequest) {
         const accessToken = await requireMetaToken(authed.uid);
         if (accessToken instanceof NextResponse) return accessToken;
 
-        const body = await request.json();
-        const { adAccountId } = body;
+        const body = await request.json().catch(() => null);
+        const adAccountId = body?.adAccountId;
 
-        if (!adAccountId) {
-            logger.error('pixels', 'Missing ad account ID in request');
+        if (!isMetaId(adAccountId)) {
+            logger.error('pixels', 'Missing or invalid ad account ID in request');
             return NextResponse.json(
-                { error: 'Missing ad account ID' },
+                { error: 'Missing or invalid ad account ID' },
                 { status: 400 }
             );
         }
@@ -38,9 +39,10 @@ export async function POST(request: NextRequest) {
         const url = `${GRAPH_API_BASE}/${adAccountId}/adspixels?fields=id,name,is_unavailable,last_fired_time`;
         const response = await fetch(url, {
             headers: { Authorization: `Bearer ${accessToken}` },
+            signal: AbortSignal.timeout(20_000),
         });
 
-        const result = await response.json();
+        const result = await response.json().catch(() => ({}));
 
         if (!response.ok || result.error) {
             logger.error('pixels', 'Meta API rejected pixel request', {
@@ -52,9 +54,15 @@ export async function POST(request: NextRequest) {
                 fbtraceId: result.error?.fbtrace_id,
                 adAccountId,
             });
+            if (result.error?.code === 190 || result.error?.code === 102) {
+                return NextResponse.json(
+                    { error: 'Meta access token expired', code: 'TOKEN_EXPIRED' },
+                    { status: 401 }
+                );
+            }
             return NextResponse.json(
                 {
-                    error: result.error?.message || 'Failed to fetch pixels',
+                    error: result.error?.message || `Failed to fetch pixels (${response.status})`,
                     errorCode: result.error?.code,
                     errorSubcode: result.error?.error_subcode,
                     errorType: result.error?.type,
@@ -88,9 +96,8 @@ export async function POST(request: NextRequest) {
         });
     } catch (error) {
         logger.error('pixels', 'Fetch error', { error: serializeError(error) });
-        const message = error instanceof Error ? error.message : 'Unknown error';
         return NextResponse.json(
-            { error: message },
+            { error: 'Failed to fetch pixels' },
             { status: 500 }
         );
     }

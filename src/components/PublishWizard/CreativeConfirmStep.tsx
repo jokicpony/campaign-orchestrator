@@ -3,9 +3,12 @@
 import React, { useState } from 'react';
 import { ChevronDown, ChevronUp, Image as ImageIcon, Film, Link, ExternalLink } from 'lucide-react';
 import { AdRow, CTA_OPTIONS, CallToAction, DEFAULT_AD_TYPES } from '@/types';
+import { isSingleAdType } from '@/types/ad-types';
 import { WizardSettings } from './index';
-import { buildStacks } from '@/lib/meta/multiMedia';
+import { buildStacks, publishedAssets } from '@/lib/meta/multiMedia';
+import { safeHttpUrl } from '@/lib/url';
 import { MediaStacks } from '@/components/MediaStacks';
+import { SingleSizes } from '@/components/SingleSizes';
 
 interface CreativeConfirmStepProps {
     settings: WizardSettings;
@@ -50,7 +53,6 @@ export function CreativeConfirmStep({ settings, selectedAds, onUpdate }: Creativ
         });
     };
 
-    const getAssetCount = (ad: AdRow): number => ad.assets.length;
     const getCopyCount = (ad: AdRow): { pt: number; hl: number; hlUnused: number } => ({
         // Carousels publish only Primary Text 1
         pt: (ad.adType === 'carousel' ? ad.slots.primaryTexts.slice(0, 1) : ad.slots.primaryTexts).filter(Boolean).length,
@@ -72,18 +74,21 @@ export function CreativeConfirmStep({ settings, selectedAds, onUpdate }: Creativ
             </div>
 
             <p className="text-sm text-foreground-muted">
-                Review and make any last-minute changes to URLs or CTAs before publishing.
+                Last check on URLs and CTAs.
             </p>
 
             {/* Ad List */}
             <div className="space-y-3">
                 {selectedAds.map((ad) => {
                     const isExpanded = expandedRows.has(ad.id);
-                    const assetCount = getAssetCount(ad);
+                    // What publishes: a single ad's sizes (one per shape, up to 3)
+                    const assets = publishedAssets(ad.adType, ad.assets);
+                    const assetCount = assets.length;
                     const copyCount = getCopyCount(ad);
                     const displayedAsset = ad.assets[0];
                     const isMultiMedia = ad.adType === 'multi_media';
                     const stackCount = isMultiMedia ? buildStacks(ad.assets).length : 0;
+                    const showSizes = isSingleAdType(ad.adType) && ad.assets.length > 1;
 
                     return (
                         <div
@@ -121,7 +126,7 @@ export function CreativeConfirmStep({ settings, selectedAds, onUpdate }: Creativ
                                             {getAdTypeLabel(ad)}
                                         </span>
                                         <span>
-                                            {assetCount} asset{assetCount !== 1 ? 's' : ''}
+                                            {assetCount} {showSizes && assetCount > 1 ? 'sizes' : `asset${assetCount !== 1 ? 's' : ''}`}
                                             {isMultiMedia && ` in ${stackCount} stack${stackCount !== 1 ? 's' : ''}`}
                                         </span>
                                         <span>•</span>
@@ -138,9 +143,9 @@ export function CreativeConfirmStep({ settings, selectedAds, onUpdate }: Creativ
                                     <span className="truncate" title={getEffectiveUrl(ad) || 'No URL set'}>
                                         {getEffectiveUrl(ad) || 'No URL'}
                                     </span>
-                                    {getEffectiveUrl(ad) && (
+                                    {safeHttpUrl(getEffectiveUrl(ad)) && (
                                         <a
-                                            href={getEffectiveUrl(ad)}
+                                            href={safeHttpUrl(getEffectiveUrl(ad))!}
                                             target="_blank"
                                             rel="noopener noreferrer"
                                             className="p-1 rounded hover:bg-background opacity-0 group-hover:opacity-100 transition-opacity"
@@ -175,13 +180,20 @@ export function CreativeConfirmStep({ settings, selectedAds, onUpdate }: Creativ
                                 <div className="px-4 pb-4 -mt-1 space-y-2">
                                     <MediaStacks assets={ad.assets} size="md" />
                                     <p className="text-xs text-foreground-muted">
-                                        Shapes of the same creative are stacked by file name — Meta shows the one that fits each placement.
+                                        Meta shows the shape that fits each placement.
                                     </p>
                                     {ad.assets.some(a => a.type === 'image' && !a.dimensions) && (
                                         <p className="text-xs text-amber-500">
                                             Some images have no size info from Drive, so they can&apos;t be stacked.
                                         </p>
                                     )}
+                                </div>
+                            )}
+
+                            {/* Single ads: where each size goes */}
+                            {showSizes && (
+                                <div className="px-4 pb-4 -mt-1">
+                                    <SingleSizes assets={ad.assets} size="md" />
                                 </div>
                             )}
 
@@ -221,13 +233,13 @@ export function CreativeConfirmStep({ settings, selectedAds, onUpdate }: Creativ
                                     </div>
 
                                     {/* Assets Preview (multi-media shows stacks above instead) */}
-                                    {ad.assets.length > 0 && !isMultiMedia && (
+                                    {assets.length > 0 && !isMultiMedia && !showSizes && (
                                         <div>
                                             <label className="block text-xs font-medium text-foreground-muted mb-2">
-                                                Assets ({ad.assets.length})
+                                                Assets ({assets.length})
                                             </label>
                                             <div className="flex gap-2 overflow-x-auto pb-2">
-                                                {ad.assets.map((asset, idx) => (
+                                                {assets.map((asset, idx) => (
                                                     <div
                                                         key={asset.id || idx}
                                                         className="w-16 h-16 rounded-lg overflow-hidden bg-background flex-shrink-0 border border-border"
@@ -262,7 +274,7 @@ export function CreativeConfirmStep({ settings, selectedAds, onUpdate }: Creativ
                                             <div className="space-y-1 max-h-24 overflow-y-auto">
                                                 {(ad.adType === 'carousel' ? ad.slots.primaryTexts.slice(0, 1) : ad.slots.primaryTexts).filter(Boolean).map((slot, idx) => (
                                                     <p key={idx} className="text-xs text-foreground bg-background p-2 rounded truncate">
-                                                        {slot?.localText || slot?.masterItem.text}
+                                                        {slot?.isCustomized ? (slot.localText ?? '') : slot?.masterItem.text}
                                                     </p>
                                                 ))}
                                             </div>
@@ -274,14 +286,17 @@ export function CreativeConfirmStep({ settings, selectedAds, onUpdate }: Creativ
                                             <div className="space-y-1 max-h-24 overflow-y-auto">
                                                 {/* Carousel headlines are positional (Card N = Headline N) — keep gaps visible */}
                                                 {(ad.adType === 'carousel'
-                                                    ? ad.slots.headlines.slice(0, ad.assets.length)
+                                                    ? ad.slots.headlines.slice(0, Math.min(ad.assets.length, 10))
                                                     : ad.slots.headlines.filter(Boolean)
-                                                ).map((slot, idx) => (
-                                                    <p key={idx} className="text-xs text-foreground bg-background p-2 rounded truncate">
-                                                        {ad.adType === 'carousel' && <span className="text-foreground-muted">Card {idx + 1}: </span>}
-                                                        {slot ? (slot.localText || slot.masterItem.text) : <span className="italic text-foreground-muted">no headline</span>}
-                                                    </p>
-                                                ))}
+                                                ).map((slot, idx) => {
+                                                    const hlText = slot ? (slot.isCustomized ? (slot.localText ?? '') : slot.masterItem.text) : '';
+                                                    return (
+                                                        <p key={idx} className="text-xs text-foreground bg-background p-2 rounded truncate">
+                                                            {ad.adType === 'carousel' && <span className="text-foreground-muted">Card {idx + 1}: </span>}
+                                                            {hlText ? hlText : <span className="italic text-foreground-muted">no headline</span>}
+                                                        </p>
+                                                    );
+                                                })}
                                             </div>
                                         </div>
                                     </div>

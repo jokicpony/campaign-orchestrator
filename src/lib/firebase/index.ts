@@ -7,15 +7,14 @@ export {
     updateCampaign,
     deleteCampaign,
     listAllCampaigns,
+    markCampaignOpened,
+    setCampaignPosition,
     // Locking
     acquireLock,
     releaseLock,
     refreshLock,
     // User
-    getUserPreferences,
-    saveUserPreferences,
     initializeUserDocument,
-    type UserPreferences,
     // Global Settings
     getGlobalSettings,
     updateGlobalSettings,

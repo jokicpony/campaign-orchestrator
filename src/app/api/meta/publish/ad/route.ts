@@ -1,19 +1,30 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/server/verifyAuth';
+import { isMetaId } from '@/lib/server/ids';
 import { requireMetaToken } from '@/lib/server/metaAuth';
+import { safeHttpUrl } from '@/lib/url';
 import { logger, serializeError, serializeMetaError } from '@/lib/logger';
 import crypto from 'crypto';
 
 import { GRAPH_API_BASE } from '@/lib/meta/constants';
+import { MetaGraphError } from '@/lib/meta/client';
+import { waitForVideoReady, VIDEO_WAIT_SECONDS } from '@/lib/server/metaVideo';
 import { CAROUSEL_MIN_CARDS, CAROUSEL_MAX_CARDS } from '@/types/ad-types';
 import {
     buildMediaSourcingSpec,
+    buildPlacementSpec,
     mediaKey,
     mediaLabel,
     normalizeMediaItems,
+    singleAdSizes,
+    type MultiMediaItem,
+    type SingleSize,
 } from '@/lib/meta/multiMedia';
 
 // Advantage+ creative enhancement toggles supported by degrees_of_freedom_spec
+/** Every type the app publishes. Flexible (creative_asset_groups_spec) was retired in Nov 2026. */
+const PUBLISHABLE_AD_TYPES: unknown[] = ['multi_media', 'carousel', 'single_image', 'single_video'];
+
 const ENHANCEMENT_KEYS = [
     'enhance_cta',
     'adapt_to_placement',
@@ -32,10 +43,11 @@ const ENHANCEMENT_KEYS = [
 ] as const;
 
 function buildCreativeFeatures(
-    enhancements: Record<string, boolean>,
+    enhancements: Record<string, boolean> | null | undefined,
     hasVideo: boolean
 ): Record<string, { enroll_status: string }> {
     const features: Record<string, { enroll_status: string }> = {};
+    if (!enhancements || typeof enhancements !== 'object') return features;
     for (const key of ENHANCEMENT_KEYS) {
         if (!enhancements[key]) continue;
         if (key === 'video_auto_crop' && !hasVideo) continue;
@@ -52,65 +64,231 @@ interface CarouselCard {
     videoId?: string;
 }
 
-// Video-readiness polling can legitimately wait ~60s before the two Meta
+// Video-readiness polling can wait up to VIDEO_WAIT_MS before the two Meta
 // creation calls even start — give the function room beyond the plan default.
 // (Vercel: values above 60s require a Pro plan; lower if deploying on Hobby.)
 export const maxDuration = 300;
 
-const MAX_VIDEO_POLL_ATTEMPTS = 20;
-const VIDEO_POLL_INTERVAL_MS = 3000; // 3 seconds between polls
+/** Never taken from the request. */
+const PUBLISH_STATUS = 'PAUSED';
+
+/** Meta's error envelope as the wizard reads it (classifyPublishError). */
+function metaErrorResponse(data: { error?: { message?: string; type?: string; code?: number; error_subcode?: number } }, status: number, fallback: string) {
+    return NextResponse.json(
+        {
+            error: data.error?.message || fallback,
+            errorType: data.error?.type,
+            errorCode: data.error?.code,
+            details: data.error,
+            fullResponse: data,
+        },
+        { status: status || 500 }
+    );
+}
 
 /**
- * Poll a video until Meta finishes processing it. Videos must be 'ready'
- * before they can be referenced by an ad creative. Returns the video's
- * thumbnail when available (required for carousel video cards).
+ * The two-step types (carousel, single image/video): create the AdCreative,
+ * then the ad that uses it, PAUSED. Multi-media sends its creative inline instead.
  */
-async function waitForVideoReady(
-    accessToken: string,
-    videoId: string,
-    sid: string
-): Promise<{ status: 'ready' | 'error' | 'timeout'; thumbnailUrl: string | null }> {
-    for (let attempt = 1; attempt <= MAX_VIDEO_POLL_ATTEMPTS; attempt++) {
-        const statusRes = await fetch(
-            `${GRAPH_API_BASE}/${videoId}?fields=status,picture`,
-            { headers: { Authorization: `Bearer ${accessToken}` } }
-        );
-        const statusData = await statusRes.json();
-        const videoStatus = statusData.status?.video_status;
+async function createCreativeThenAd(opts: {
+    accessToken: string;
+    adAccountId: string;
+    adSetId: string;
+    adName: string;
+    pixelId: string;
+    creativePayload: Record<string, string>;
+    label: string;
+    sid: string;
+}): Promise<NextResponse> {
+    const { accessToken, adAccountId, adSetId, adName, pixelId, creativePayload, label, sid } = opts;
+    const post = (edge: string, payload: Record<string, string>) => fetch(`${GRAPH_API_BASE}/${adAccountId}/${edge}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: `Bearer ${accessToken}` },
+        body: new URLSearchParams(payload),
+        signal: AbortSignal.timeout(45_000),
+    });
 
-        logger.debug('publish', `Video status poll ${attempt}/${MAX_VIDEO_POLL_ATTEMPTS}`, { sid, videoId, videoStatus });
-
-        if (videoStatus === 'ready') {
-            // Prefer the full-size preferred thumbnail: the video's `picture`
-            // field is a 160×160 preview (seen in the Oct 2026 probe) and would
-            // become the ad's lead-image when a video is the primary media
-            let thumbnailUrl: string | null = null;
-            try {
-                const thumbRes = await fetch(
-                    `${GRAPH_API_BASE}/${videoId}/thumbnails?fields=id,is_preferred,uri`,
-                    { headers: { Authorization: `Bearer ${accessToken}` } }
-                );
-                const thumbData = await thumbRes.json();
-                if (thumbData.data && thumbData.data.length > 0) {
-                    const thumbs = thumbData.data as Array<{ is_preferred?: boolean; uri: string }>;
-                    thumbnailUrl = (thumbs.find((t) => t.is_preferred) || thumbs[0]).uri;
-                }
-            } catch (e) {
-                logger.warn('publish', 'Thumbnail lookup failed (falling back to picture)', { sid, videoId, error: serializeError(e) });
-            }
-            return { status: 'ready', thumbnailUrl: thumbnailUrl || statusData.picture || null };
-        }
-
-        if (videoStatus === 'error') {
-            logger.error('publish', 'Video processing failed on Meta servers', { sid, videoId, status: statusData.status });
-            return { status: 'error', thumbnailUrl: null };
-        }
-
-        if (attempt < MAX_VIDEO_POLL_ATTEMPTS) {
-            await new Promise(resolve => setTimeout(resolve, VIDEO_POLL_INTERVAL_MS));
-        }
+    const creativeResponse = await post('adcreatives', creativePayload);
+    const creativeData = await creativeResponse.json().catch(() => ({}));
+    if (!creativeResponse.ok || creativeData.error) {
+        logger.error('publish', `AdCreative creation failed (${label})`, { sid, metaError: serializeMetaError(creativeData), payload: creativePayload });
+        return metaErrorResponse(creativeData, creativeResponse.status, `Failed to create ${label} ad creative (${creativeResponse.status})`);
     }
-    return { status: 'timeout', thumbnailUrl: null };
+    const creativeId = creativeData.id;
+    logger.info('publish', `AdCreative created (${label})`, { sid, creativeId });
+
+    const adPayload: Record<string, string> = {
+        name: adName,
+        adset_id: adSetId,
+        status: PUBLISH_STATUS,
+        creative: JSON.stringify({ creative_id: creativeId }),
+        ...(pixelId ? { tracking_specs: JSON.stringify([{ 'action.type': ['offsite_conversion'], fb_pixel: [pixelId] }]) } : {}),
+    };
+    const adResponse = await post('ads', adPayload);
+    const adData = await adResponse.json().catch(() => ({}));
+    if (!adResponse.ok || adData.error) {
+        logger.error('publish', `Ad creation error (${label})`, { sid, metaError: serializeMetaError(adData), payload: adPayload });
+        return metaErrorResponse(adData, adResponse.status, `Failed to create ${label} ad (${adResponse.status})`);
+    }
+
+    logger.info('publish', `Ad created (${label})`, { sid, adId: adData.id, creativeId, adName });
+    return NextResponse.json({ success: true, adId: adData.id, creativeId, adName });
+}
+
+/**
+ * Single Image / Single Video with 2–3 sizes: placement asset customization
+ * (asset_feed_spec, optimization_type PLACEMENT), sent inline like
+ * multi-media. Each size gets the placements singleAdSizes assigned it
+ * (9:16 → Stories & Reels, 4:5 → Feed, …) and one size covers the rest.
+ */
+async function publishSized(opts: {
+    type: 'image' | 'video';
+    accessToken: string;
+    adAccountId: string;
+    adSetId: string;
+    adName: string;
+    pageId: string;
+    instagramActorId: string;
+    pixelId: string;
+    destinationUrl: string;
+    callToAction: string;
+    urlParameters: string;
+    enhancements: Record<string, boolean>;
+    primaryTexts: string[];
+    headlines: string[];
+    /** singleAdSizes of the request's media, lead first */
+    sizes: SingleSize<MultiMediaItem>[];
+    sid: string;
+}): Promise<NextResponse> {
+    const { type, accessToken, adAccountId, adSetId, adName, pageId, instagramActorId, pixelId, destinationUrl, callToAction, urlParameters, enhancements, primaryTexts, headlines, sizes, sid } = opts;
+    const items = sizes.map(s => s.asset);
+    const isVideo = type === 'video';
+    const idOf = (item: MultiMediaItem) => (isVideo ? item.videoId : item.hash)!;
+
+    // Videos must finish processing, and each needs a thumbnail
+    const thumbs: (string | null)[] = items.map(() => null);
+    if (isVideo) {
+        const checks = await Promise.all(items.map(v => waitForVideoReady(accessToken, v.videoId!, sid)));
+        const failed = checks.findIndex(r => r.status !== 'ready');
+        if (failed >= 0) {
+            const label = mediaLabel(items[failed], failed);
+            return NextResponse.json(
+                {
+                    error: checks[failed].status === 'error'
+                        ? `Video ${label} failed processing on Meta. Please re-upload it.`
+                        : `Video ${label} is still processing after ${VIDEO_WAIT_SECONDS}s. Please try again in a minute.`,
+                    sid,
+                },
+                { status: 422 }
+            );
+        }
+        const noThumb = checks.findIndex(r => !r.thumbnailUrl);
+        if (noThumb >= 0) {
+            return NextResponse.json(
+                { error: `Video ${mediaLabel(items[noThumb], noThumb)} has no thumbnail on Meta yet. Try again in a minute.`, sid },
+                { status: 422 }
+            );
+        }
+        checks.forEach((c, i) => { thumbs[i] = c.thumbnailUrl; });
+    }
+
+    const assetFeedSpec = buildPlacementSpec({
+        type,
+        media: sizes.map((size, i) => ({
+            id: idOf(size.asset),
+            ...(isVideo && { thumbnailUrl: thumbs[i]! }),
+            placement: size.placement,
+        })),
+        primaryTexts,
+        headlines,
+        link: destinationUrl,
+        callToAction,
+    });
+
+    const storyBase = {
+        page_id: pageId,
+        ...(instagramActorId && { instagram_user_id: instagramActorId }),
+    };
+    const extras: Record<string, unknown> = {};
+    const creativeFeatures = buildCreativeFeatures(enhancements, isVideo);
+    if (Object.keys(creativeFeatures).length > 0) {
+        extras.degrees_of_freedom_spec = { creative_features_spec: creativeFeatures };
+    }
+    if (urlParameters) extras.url_tags = urlParameters;
+
+    const adPayloadFor = (creative: Record<string, unknown>): Record<string, string> => ({
+        name: adName,
+        adset_id: adSetId,
+        status: PUBLISH_STATUS,
+        creative: JSON.stringify({ name: `${adName} - Creative`, ...creative, ...extras }),
+        ...(pixelId ? { tracking_specs: JSON.stringify([{ 'action.type': ['offsite_conversion'], fb_pixel: [pixelId] }]) } : {}),
+    });
+    const postAd = (payload: Record<string, string>) => fetch(`${GRAPH_API_BASE}/${adAccountId}/ads`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: `Bearer ${accessToken}` },
+        body: new URLSearchParams(payload),
+        signal: AbortSignal.timeout(45_000),
+    });
+
+    const adPayload = adPayloadFor({ object_story_spec: storyBase, asset_feed_spec: assetFeedSpec });
+    logger.info('publish', `Creating ad via placement rules (single ${type}, sizes)`, {
+        sid,
+        sizes: sizes.map(s => `${s.variant}→${s.placement}`),
+        bodiesCount: primaryTexts.length,
+        titlesCount: headlines.length,
+        instagramActorId: instagramActorId || '(none)',
+    });
+    const adResponse = await postAd(adPayload);
+    const adData = await adResponse.json().catch(() => ({}));
+
+    if (!adResponse.ok || adData.error) {
+        logger.error('publish', `Ad creation error (single ${type}, placement rules)`, { sid, metaError: serializeMetaError(adData), payload: adPayload });
+        return metaErrorResponse(adData, adResponse.status, `Failed to create the ${type} ad (${adResponse.status})`);
+    }
+
+    // Read back the stored media and rules; a shortfall becomes a warning
+    // (the ad exists either way)
+    const warnings: string[] = [];
+    try {
+        const readRes = await fetch(
+            `${GRAPH_API_BASE}/${adData.id}?fields=${encodeURIComponent('creative{id,asset_feed_spec}')}`,
+            { headers: { Authorization: `Bearer ${accessToken}` }, signal: AbortSignal.timeout(20_000) }
+        );
+        const readData = await readRes.json().catch(() => null);
+        if (!readRes.ok || !readData || readData.error) {
+            warnings.push('Could not verify placement setup — check this ad in Ads Manager.');
+            logger.warn('publish', `Single ${type} sizes read-back returned error`, { sid, adId: adData.id, status: readRes.status, error: readData?.error });
+        } else {
+            const stored = readData.creative?.asset_feed_spec;
+            const storedIds = new Set(((isVideo ? stored?.videos : stored?.images) ?? [])
+                .map((m: { video_id?: string; hash?: string }) => (isVideo ? m.video_id : m.hash)));
+            const missing = sizes.filter(s => !storedIds.has(idOf(s.asset))).map((s, i) => mediaLabel(s.asset, i));
+            const rulesSent = (assetFeedSpec.asset_customization_rules as unknown[]).length;
+            const rulesStored = (stored?.asset_customization_rules ?? []).length;
+            if (!stored) {
+                warnings.push('Meta returned no placement setup for this ad — check it in Ads Manager.');
+            } else {
+                if (missing.length > 0) warnings.push(`Meta didn't keep ${missing.join(', ')} — check this ad in Ads Manager.`);
+                if (rulesStored < rulesSent) warnings.push(`Meta kept ${rulesStored} of ${rulesSent} placement rules — check which size shows where in Ads Manager.`);
+            }
+            logger[warnings.length > 0 ? 'warn' : 'info']('publish', `Single ${type} sizes read-back`, {
+                sid, adId: adData.id, creativeId: readData.creative?.id,
+                sizesSent: sizes.length, sizesStored: storedIds.size, rulesSent, rulesStored,
+                bodiesStored: stored?.bodies?.length, titlesStored: stored?.titles?.length,
+            });
+        }
+    } catch (e) {
+        warnings.push('Could not verify placement setup — check this ad in Ads Manager.');
+        logger.warn('publish', `Single ${type} sizes read-back failed (ad was created)`, { sid, adId: adData.id, error: serializeError(e) });
+    }
+
+    logger.info('publish', `Ad created (single ${type}, sizes)`, { sid, adId: adData.id, adName });
+    return NextResponse.json({
+        success: true,
+        adId: adData.id,
+        adName,
+        ...(warnings.length > 0 && { warning: warnings.join(' ') }),
+    });
 }
 
 /**
@@ -133,7 +311,7 @@ async function waitForVideoReady(
  *   imageHashes?: string[],    // Pre-uploaded image hashes
  *   videoIds?: string[],       // Pre-uploaded video IDs
  *   urlParameters?: string,    // UTM tracking params
- *   status: 'PAUSED' | 'ACTIVE',
+ *   (status is always PAUSED — set here, never taken from the request)
  * }
  */
 export async function POST(request: NextRequest) {
@@ -144,27 +322,38 @@ export async function POST(request: NextRequest) {
         const accessToken = await requireMetaToken(authed.uid);
         if (accessToken instanceof NextResponse) return accessToken;
 
-        const body = await request.json();
+        const body = await request.json().catch(() => null);
+        if (!body || typeof body !== 'object') {
+            return NextResponse.json({ error: 'Invalid JSON request body' }, { status: 400 });
+        }
         const {
             adAccountId,
             adSetId,
             pageId,
             adName,
-            destinationUrl,
+            destinationUrl: rawDestinationUrl,
             callToAction = 'LEARN_MORE',
             primaryTexts = [],
             headlines = [],
             imageHashes = [],
             videoIds = [],
-            urlParameters = '',
-            status = 'PAUSED',
-            adType = 'flexible', // 'flexible' | 'single_image' | 'single_video' | 'carousel' | 'multi_media'
+            urlParameters: rawUrlParameters = '',
+            adType, // 'multi_media' | 'carousel' | 'single_image' | 'single_video'
             cards = [], // Ordered carousel cards: [{ type, hash?, videoId? }] — pairs with headlines by index
             media = [], // Ordered multi-media items: [{ type, name?, hash?, videoId?, width?, height?, stack? }] — [0] is primary
             pixelId = '', // Pixel ID for conversion tracking
             enhancements = {}, // Creative enhancement toggles
             instagramActorId = '', // Instagram Business Account ID
         } = body;
+
+        // Strip any accidental leading `?` from url_tags (Meta prepends `?` itself).
+        const urlParameters = typeof rawUrlParameters === 'string'
+            ? rawUrlParameters.trim().replace(/^\?+/, '')
+            : '';
+
+        // Every ad is created PAUSED, whatever the request says: a person turns
+        // ads on in Ads Manager (docs/OPERATIONS.md → Decisions already made).
+        const status = PUBLISH_STATUS;
 
         // Validate required fields
         if (!adAccountId || !adSetId || !pageId) {
@@ -174,16 +363,48 @@ export async function POST(request: NextRequest) {
             );
         }
 
-        if (!adName || !destinationUrl) {
+        // Ids that go into Graph URL paths (and core Meta ids) must look like Meta ids.
+        const mediaVideoIds = [...(Array.isArray(cards) ? cards : []), ...(Array.isArray(media) ? media : [])]
+            .map((item: { videoId?: unknown }) => item?.videoId)
+            .filter(id => id !== undefined && id !== null && id !== '');
+        if (
+            !isMetaId(adAccountId) || !isMetaId(adSetId) || !isMetaId(pageId)
+            || (pixelId && !isMetaId(pixelId))
+            || (instagramActorId && !isMetaId(instagramActorId))
+            || !Array.isArray(videoIds) || ![...videoIds, ...mediaVideoIds].every(isMetaId)
+        ) {
             return NextResponse.json(
-                { error: 'adName and destinationUrl are required' },
+                { error: 'adAccountId, adSetId, pageId, pixelId, instagramActorId or a video id is not a valid Meta id' },
                 { status: 400 }
             );
         }
 
-        if (primaryTexts.length === 0 || headlines.length === 0) {
+        const destinationUrl = safeHttpUrl(typeof rawDestinationUrl === 'string' ? rawDestinationUrl : '');
+        if (typeof adName !== 'string' || !adName.trim() || !destinationUrl) {
             return NextResponse.json(
-                { error: 'At least one primary text and one headline are required' },
+                { error: 'adName and a valid http(s) destinationUrl are required' },
+                { status: 400 }
+            );
+        }
+
+        if (!PUBLISHABLE_AD_TYPES.includes(adType)) {
+            return NextResponse.json(
+                {
+                    error: adType === 'flexible'
+                        ? 'Flexible ads were retired. Switch the ad to Multi-Media in Build and publish again.'
+                        : 'The ad needs a type: Multi-Media, Carousel, Single Image or Single Video',
+                },
+                { status: 400 }
+            );
+        }
+
+        if (
+            !Array.isArray(primaryTexts) || !Array.isArray(headlines) || !Array.isArray(imageHashes)
+            || !primaryTexts.some(t => typeof t === 'string' && t.trim())
+            || !headlines.some(t => typeof t === 'string' && t.trim())
+        ) {
+            return NextResponse.json(
+                { error: 'At least one non-empty primary text and one non-empty headline are required' },
                 { status: 400 }
             );
         }
@@ -192,6 +413,15 @@ export async function POST(request: NextRequest) {
             if (!Array.isArray(cards) || cards.length < CAROUSEL_MIN_CARDS) {
                 return NextResponse.json(
                     { error: `Carousel ads require at least ${CAROUSEL_MIN_CARDS} cards, in order` },
+                    { status: 400 }
+                );
+            }
+            const invalidCard = (cards as CarouselCard[]).slice(0, CAROUSEL_MAX_CARDS).some(
+                c => !c || (c.type === 'video' ? !c.videoId : c.type === 'image' ? !c.hash : true)
+            );
+            if (invalidCard) {
+                return NextResponse.json(
+                    { error: 'Every carousel card must include a valid image hash or video id' },
                     { status: 400 }
                 );
             }
@@ -212,6 +442,25 @@ export async function POST(request: NextRequest) {
         // Generate a unique session ID to correlate all logs from this publish attempt
         const sid = crypto.randomBytes(4).toString('hex');
 
+        // A single ad with 2–3 sizes (one per shape, same rule as the row):
+        // each size goes to its placements through placement asset customization
+        const isSingleAd = adType === 'single_image' || adType === 'single_video';
+        const singleSizes = isSingleAd
+            ? singleAdSizes(normalizeMediaItems(media).items.map(item => ({
+                ...item,
+                name: item.name ?? '',
+                dimensions: item.width && item.height ? { width: item.width, height: item.height } : undefined,
+            }))).sizes
+            : [];
+        const sized = singleSizes.length > 1 ? singleSizes : null;
+        const leadType = sized?.[0].asset.type;
+        if (sized && leadType !== (adType === 'single_video' ? 'video' : 'image')) {
+            return NextResponse.json(
+                { error: `This ${adType} ad leads with a ${leadType} — check that the asset type matches the ad type.`, sid },
+                { status: 422 }
+            );
+        }
+
         logger.info('publish', 'Ad publish request', {
             sid, adAccountId, adSetId, pageId, adName, destinationUrl, callToAction,
             primaryTextsCount: primaryTexts.length, headlinesCount: headlines.length,
@@ -219,71 +468,57 @@ export async function POST(request: NextRequest) {
             videoIdsCount: videoIds.length, urlParameters, status,
         });
 
-        // Check ad set's is_dynamic_creative status for diagnostics
-        try {
-            const adSetCheckRes = await fetch(
-                `${GRAPH_API_BASE}/${adSetId}?fields=id,name,is_dynamic_creative,campaign{id,name,objective}`,
-                { headers: { Authorization: `Bearer ${accessToken}` } }
-            );
-            const adSetData = await adSetCheckRes.json();
-            logger.debug('publish', 'Target ad set info', { sid, adSetData });
-        } catch (e) {
-            logger.warn('publish', 'Could not fetch ad set info', { sid, error: serializeError(e) });
-        }
-
         // UTM parameters are NOT appended to destinationUrl — each creative
         // carries them in `url_tags` (see docs/META_API.md).
         logger.debug('publish', 'Ad info', { sid, adType, urlParameters });
 
-        // Verify ALL referenced videos have finished processing before creating
-        // the ad — a still-processing video can fail the whole creative, and
-        // flexible ads routinely carry several. Polls run in parallel, so the
-        // wait is one polling window regardless of video count. The lead
-        // video's thumbnail is captured for video_data creatives.
-        // (Carousel and multi-media handle their own per-item video readiness below.)
+        // Verify the lead video for a 1-size single_video ad has finished
+        // processing and capture its full-size thumbnail. Let MetaGraphError
+        // propagate to the outer catch so rate limits (code 17) and expired
+        // tokens (190/102) are never swallowed or misclassified.
+        // (Sized singles, carousel, and multi-media handle their own polling below.)
         let videoThumbnailUrl: string | null = null;
         const firstVideoId = videoIds[0];
         const firstImageHash = imageHashes[0];
 
-        if (adType !== 'carousel' && adType !== 'multi_media' && videoIds.length > 0) {
-            try {
-                logger.info('publish', 'Polling video processing status', { sid, videoCount: videoIds.length });
-                const results = await Promise.all(
-                    (videoIds as string[]).map(id => waitForVideoReady(accessToken, id, sid))
+        if (adType === 'single_video' && !sized && firstVideoId) {
+            logger.info('publish', 'Polling video processing status', { sid, videoId: firstVideoId });
+            const result = await waitForVideoReady(accessToken, firstVideoId as string, sid);
+
+            if (result.status === 'error') {
+                return NextResponse.json(
+                    { error: 'Video failed processing on Meta. Please re-upload it.', sid },
+                    { status: 422 }
                 );
-
-                const errorIndex = results.findIndex(r => r.status === 'error');
-                if (errorIndex >= 0) {
-                    return NextResponse.json(
-                        { error: `Video ${errorIndex + 1} of ${videoIds.length} failed processing on Meta. Please re-upload it.` },
-                        { status: 422 }
-                    );
-                }
-                const timeoutIndex = results.findIndex(r => r.status === 'timeout');
-                if (timeoutIndex >= 0) {
-                    logger.error('publish', 'Video still processing after max attempts', { sid, videoId: videoIds[timeoutIndex], attempts: MAX_VIDEO_POLL_ATTEMPTS });
-                    return NextResponse.json(
-                        { error: `Video ${timeoutIndex + 1} of ${videoIds.length} is still processing after ${MAX_VIDEO_POLL_ATTEMPTS * VIDEO_POLL_INTERVAL_MS / 1000}s. Please try again in a minute.` },
-                        { status: 422 }
-                    );
-                }
-
-                if (firstVideoId && !firstImageHash) {
-                    videoThumbnailUrl = results[0].thumbnailUrl;
-                }
-                logger.info('publish', 'All videos ready for ad use', { sid, videoCount: videoIds.length, thumbnailUrl: videoThumbnailUrl });
-            } catch (e) {
-                logger.warn('publish', 'Video status polling error (proceeding anyway)', { sid, error: serializeError(e) });
             }
+            if (result.status === 'timeout') {
+                logger.error('publish', 'Video still processing after the wait', { sid, videoId: firstVideoId, waitedSeconds: VIDEO_WAIT_SECONDS });
+                return NextResponse.json(
+                    { error: `Video is still processing after ${VIDEO_WAIT_SECONDS}s. Please try again in a minute.`, sid },
+                    { status: 422 }
+                );
+            }
+
+            videoThumbnailUrl = result.thumbnailUrl;
+            logger.info('publish', 'Video ready for ad use', { sid, videoId: firstVideoId, thumbnailUrl: videoThumbnailUrl });
         }
 
         // === ROUTE BY AD TYPE ===
         // multi_media → inline creative with media_sourcing_spec (direct ad creation)
         // carousel → object_story_spec.link_data.child_attachments (two-step)
         // single_image / single_video → asset_feed_spec + AdCreative (two-step)
-        // flexible → creative_asset_groups_spec (direct ad creation, unchanged)
+        // single_image / single_video with sizes → asset_feed_spec placement rules
+        // (Flexible's creative_asset_groups_spec was retired in Nov 2026.)
 
-        const isSingleAd = adType === 'single_image' || adType === 'single_video';
+        if (isSingleAd && sized) {
+            return publishSized({
+                type: adType === 'single_video' ? 'video' : 'image',
+                accessToken, adAccountId, adSetId, adName, pageId, instagramActorId, pixelId,
+                destinationUrl, callToAction, urlParameters, enhancements,
+                primaryTexts: primaryTexts as string[], headlines: headlines as string[],
+                sizes: sized, sid,
+            });
+        }
 
         if (adType === 'multi_media') {
             // === MULTI-MEDIA: creative.media_sourcing_spec (docs/META_API.md) ===
@@ -319,7 +554,7 @@ export async function POST(request: NextRequest) {
                     {
                         error: failed.status === 'error'
                             ? `Video ${label} failed processing on Meta. Please re-upload it.`
-                            : `Video ${label} is still processing after ${MAX_VIDEO_POLL_ATTEMPTS * VIDEO_POLL_INTERVAL_MS / 1000}s. Please try again in a minute.`,
+                            : `Video ${label} is still processing after ${VIDEO_WAIT_SECONDS}s. Please try again in a minute.`,
                         sid,
                     },
                     { status: 422 }
@@ -414,29 +649,17 @@ export async function POST(request: NextRequest) {
                         Authorization: `Bearer ${accessToken}`,
                     },
                     body: new URLSearchParams(adPayload),
+                    signal: AbortSignal.timeout(45_000),
                 }
             );
-            const adData = await adResponse.json();
+            const adData = await adResponse.json().catch(() => ({}));
 
             if (!adResponse.ok || adData.error) {
                 logger.error('publish', 'Ad creation error (multi-media path)', { sid, metaError: serializeMetaError(adData), payload: adPayload });
-                return NextResponse.json(
-                    {
-                        error: adData.error?.message || 'Failed to create multi-media ad',
-                        errorType: adData.error?.type,
-                        errorCode: adData.error?.code,
-                        details: adData.error,
-                        fullResponse: adData,
-                    },
-                    { status: adResponse.status || 500 }
-                );
+                return metaErrorResponse(adData, adResponse.status, `Failed to create multi-media ad (${adResponse.status})`);
             }
 
             // Read back what Meta actually stored and compare item-by-item.
-            // Earlier mixed-media write shapes were accepted and then silently
-            // dropped assets. Only `source: multi_media` entries are ours —
-            // Meta adds its own related_media / gen_ai items. Never fails the
-            // publish (the ad exists either way); problems become a warning.
             let mediaPersisted: number | null = null;
             const warnings: string[] = [];
             if (droppedDuplicates > 0) {
@@ -445,10 +668,10 @@ export async function POST(request: NextRequest) {
             try {
                 const readRes = await fetch(
                     `${GRAPH_API_BASE}/${adData.id}?fields=${encodeURIComponent('creative{id,media_sourcing_spec}')}`,
-                    { headers: { Authorization: `Bearer ${accessToken}` } }
+                    { headers: { Authorization: `Bearer ${accessToken}` }, signal: AbortSignal.timeout(20_000) }
                 );
-                const readData = await readRes.json();
-                const stored = readData.creative?.media_sourcing_spec;
+                const readData = await readRes.json().catch(() => null);
+                const stored = readRes.ok && !readData?.error ? readData?.creative?.media_sourcing_spec : null;
                 if (stored) {
                     type StoredMedia = { source?: string; hash?: string; video_id?: string; original_video_id?: string; group_id?: string };
                     const ours = [
@@ -477,9 +700,11 @@ export async function POST(request: NextRequest) {
                         metaAddedItems: ((stored.images?.length ?? 0) + (stored.videos?.length ?? 0)) - ours.length,
                     });
                 } else {
-                    logger.warn('publish', 'Multi-media read-back returned no media_sourcing_spec', { sid, adId: adData.id, readData });
+                    warnings.push('Could not verify stored multi-media items — check this ad in Ads Manager.');
+                    logger.warn('publish', 'Multi-media read-back returned no media_sourcing_spec', { sid, adId: adData.id, status: readRes.status, readData });
                 }
             } catch (e) {
+                warnings.push('Could not verify stored multi-media items — check this ad in Ads Manager.');
                 logger.warn('publish', 'Multi-media read-back failed (ad was created)', { sid, adId: adData.id, error: serializeError(e) });
             }
 
@@ -506,7 +731,7 @@ export async function POST(request: NextRequest) {
             // All video cards must finish processing, and each needs a
             // thumbnail (Meta requires a picture on video child attachments).
             // Polls run in parallel so a many-video deck waits one polling
-            // window (max ~60s), not one per video — serial polling of up to
+            // window (max VIDEO_WAIT_MS), not one per video — serial polling of up to
             // 10 videos could exceed the serverless execution ceiling.
             const videoChecks = await Promise.all(
                 carouselCards.map(card =>
@@ -523,26 +748,37 @@ export async function POST(request: NextRequest) {
             }
             if (videoChecks.some(r => r?.status === 'timeout')) {
                 return NextResponse.json(
-                    { error: `A carousel video is still processing after ${MAX_VIDEO_POLL_ATTEMPTS * VIDEO_POLL_INTERVAL_MS / 1000}s. Please try again in a minute.` },
+                    { error: `A carousel video is still processing after ${VIDEO_WAIT_SECONDS}s. Please try again in a minute.` },
+                    { status: 422 }
+                );
+            }
+            // Meta requires a picture on every video card (as multi-media does)
+            if (videoChecks.some(r => r && !r.thumbnailUrl)) {
+                return NextResponse.json(
+                    { error: 'A carousel video has no thumbnail on Meta yet. Try again in a minute.', sid },
                     { status: 422 }
                 );
             }
             const cardThumbnails = videoChecks.map(r => r?.thumbnailUrl ?? null);
 
-            const childAttachments = carouselCards.map((card, i) => ({
-                link: destinationUrl,
-                ...((headlines[i] ?? headlines[headlines.length - 1]) && { name: headlines[i] ?? headlines[headlines.length - 1] }),
-                ...(card.type === 'video' && card.videoId
-                    // child_attachments takes `picture` (a URL) or `image_hash`,
-                    // NOT `image_url` (that's a video_data field) — using image_url
-                    // here silently drops the thumbnail / gets the card rejected.
-                    ? { video_id: card.videoId, ...(cardThumbnails[i] && { picture: cardThumbnails[i] }) }
-                    : { image_hash: card.hash }),
-                call_to_action: {
-                    type: callToAction,
-                    value: { link: destinationUrl },
-                },
-            }));
+            const childAttachments = carouselCards.map((card, i) => {
+                // Card i pairs strictly with headline i — never borrow a neighbour's headline.
+                const cardHeadline = typeof headlines[i] === 'string' ? headlines[i].trim() : '';
+                return {
+                    link: destinationUrl,
+                    ...(cardHeadline && { name: cardHeadline }),
+                    ...(card.type === 'video' && card.videoId
+                        // child_attachments takes `picture` (a URL) or `image_hash`,
+                        // NOT `image_url` (that's a video_data field) — using image_url
+                        // here silently drops the thumbnail / gets the card rejected.
+                        ? { video_id: card.videoId, ...(cardThumbnails[i] && { picture: cardThumbnails[i] }) }
+                        : { image_hash: card.hash }),
+                    call_to_action: {
+                        type: callToAction,
+                        value: { link: destinationUrl },
+                    },
+                };
+            });
 
             const objectStorySpec: Record<string, unknown> = {
                 page_id: pageId,
@@ -585,88 +821,7 @@ export async function POST(request: NextRequest) {
                 instagramActorId: instagramActorId || '(none)',
             });
 
-            // Step 1: Create AdCreative
-            const creativeResponse = await fetch(
-                `${GRAPH_API_BASE}/${adAccountId}/adcreatives`,
-                {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                    body: new URLSearchParams({
-                        access_token: accessToken,
-                        ...creativePayload,
-                    }),
-                }
-            );
-
-            const creativeData = await creativeResponse.json();
-
-            if (!creativeResponse.ok || creativeData.error) {
-                logger.error('publish', 'Carousel AdCreative creation failed', { sid, metaError: serializeMetaError(creativeData), payload: creativePayload });
-                return NextResponse.json(
-                    {
-                        error: creativeData.error?.message || 'Failed to create carousel ad creative',
-                        errorType: creativeData.error?.type,
-                        errorCode: creativeData.error?.code,
-                        details: creativeData.error,
-                        fullResponse: creativeData,
-                    },
-                    { status: creativeResponse.status || 500 }
-                );
-            }
-
-            const creativeId = creativeData.id;
-            logger.info('publish', 'Carousel AdCreative created', { sid, creativeId });
-
-            // Step 2: Create Ad referencing the creative
-            const adPayload: Record<string, string> = {
-                name: adName,
-                adset_id: adSetId,
-                status: status,
-                creative: JSON.stringify({ creative_id: creativeId }),
-            };
-
-            if (pixelId) {
-                adPayload.tracking_specs = JSON.stringify([
-                    { 'action.type': ['offsite_conversion'], fb_pixel: [pixelId] },
-                ]);
-            }
-
-            const adResponse = await fetch(
-                `${GRAPH_API_BASE}/${adAccountId}/ads`,
-                {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                    body: new URLSearchParams({
-                        access_token: accessToken,
-                        ...adPayload,
-                    }),
-                }
-            );
-
-            const adData = await adResponse.json();
-
-            if (!adResponse.ok || adData.error) {
-                logger.error('publish', 'Ad creation error (carousel path)', { sid, metaError: serializeMetaError(adData), payload: adPayload });
-                return NextResponse.json(
-                    {
-                        error: adData.error?.message || 'Failed to create carousel ad',
-                        errorType: adData.error?.type,
-                        errorCode: adData.error?.code,
-                        details: adData.error,
-                        fullResponse: adData,
-                    },
-                    { status: adResponse.status || 500 }
-                );
-            }
-
-            logger.info('publish', 'Ad created (carousel path)', { sid, adId: adData.id, creativeId, adName });
-
-            return NextResponse.json({
-                success: true,
-                adId: adData.id,
-                creativeId,
-                adName,
-            });
+            return createCreativeThenAd({ accessToken, adAccountId, adSetId, adName, pixelId, creativePayload, label: 'carousel', sid });
 
         } else if (isSingleAd) {
             // === SINGLE IMAGE/VIDEO: asset_feed_spec + AdCreative → Ad ===
@@ -687,6 +842,12 @@ export async function POST(request: NextRequest) {
                 ...(instagramActorId && { instagram_user_id: instagramActorId }),
             };
 
+            if (adType === 'single_video' && firstVideoId && !videoThumbnailUrl) {
+                return NextResponse.json(
+                    { error: 'The video has no thumbnail on Meta yet. Try again in a minute.', sid },
+                    { status: 422 }
+                );
+            }
             if (adType === 'single_video' && firstVideoId) {
                 objectStorySpec.video_data = {
                     video_id: firstVideoId,
@@ -726,7 +887,7 @@ export async function POST(request: NextRequest) {
             };
 
             // Build degrees_of_freedom_spec for Advantage+ creative enhancements
-            const creativeFeatures = buildCreativeFeatures(enhancements, videoIds.length > 0);
+            const creativeFeatures = buildCreativeFeatures(enhancements, adType === 'single_video');
 
             if (Object.keys(creativeFeatures).length > 0) {
                 creativePayload.degrees_of_freedom_spec = JSON.stringify({
@@ -748,230 +909,26 @@ export async function POST(request: NextRequest) {
                 instagramActorId: instagramActorId || '(none)',
             });
 
-            // Step 1: Create AdCreative
-            const creativeResponse = await fetch(
-                `${GRAPH_API_BASE}/${adAccountId}/adcreatives`,
-                {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                    body: new URLSearchParams({
-                        access_token: accessToken,
-                        ...creativePayload,
-                    }),
-                }
-            );
-
-            const creativeData = await creativeResponse.json();
-
-            if (!creativeResponse.ok || creativeData.error) {
-                logger.error('publish', 'AdCreative creation failed', { sid, metaError: serializeMetaError(creativeData), payload: creativePayload });
-                return NextResponse.json(
-                    {
-                        error: creativeData.error?.message || 'Failed to create ad creative',
-                        errorType: creativeData.error?.type,
-                        errorCode: creativeData.error?.code,
-                        details: creativeData.error,
-                        fullResponse: creativeData,
-                    },
-                    { status: creativeResponse.status || 500 }
-                );
-            }
-
-            const creativeId = creativeData.id;
-            logger.info('publish', 'AdCreative created', { sid, creativeId });
-
-            // Step 2: Create Ad referencing the creative
-            const adPayload: Record<string, string> = {
-                name: adName,
-                adset_id: adSetId,
-                status: status,
-                creative: JSON.stringify({ creative_id: creativeId }),
-            };
-
-            // Add tracking specs for pixel
-            if (pixelId) {
-                adPayload.tracking_specs = JSON.stringify([
-                    { 'action.type': ['offsite_conversion'], fb_pixel: [pixelId] },
-                ]);
-            }
-
-            const adResponse = await fetch(
-                `${GRAPH_API_BASE}/${adAccountId}/ads`,
-                {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                    body: new URLSearchParams({
-                        access_token: accessToken,
-                        ...adPayload,
-                    }),
-                }
-            );
-
-            const adData = await adResponse.json();
-
-            if (!adResponse.ok || adData.error) {
-                logger.error('publish', 'Ad creation error (single ad path)', { sid, metaError: serializeMetaError(adData), payload: adPayload });
-                return NextResponse.json(
-                    {
-                        error: adData.error?.message || 'Failed to create ad',
-                        errorType: adData.error?.type,
-                        errorCode: adData.error?.code,
-                        details: adData.error,
-                        fullResponse: adData,
-                    },
-                    { status: adResponse.status || 500 }
-                );
-            }
-
-            logger.info('publish', 'Ad created (single ad path)', { sid, adId: adData.id, creativeId, adName });
-
-            return NextResponse.json({
-                success: true,
-                adId: adData.id,
-                creativeId,
-                adName,
-            });
-
-        } else {
-            // === FLEXIBLE AD: creative_asset_groups_spec (current path, unchanged) ===
-
-            // Build texts array
-            const texts: Array<{ text: string, text_type: string }> = [];
-            (primaryTexts as string[]).slice(0, 5).forEach((text: string) => {
-                texts.push({ text, text_type: 'primary_text' });
-            });
-            (headlines as string[]).slice(0, 5).forEach((text: string) => {
-                texts.push({ text, text_type: 'headline' });
-            });
-
-            // Build the asset group
-            const assetGroup: Record<string, unknown> = {
-                texts,
-                call_to_action: {
-                    type: callToAction,
-                    value: { link: destinationUrl },
-                },
-            };
-
-            // Add images
-            if (imageHashes.length > 0) {
-                assetGroup.images = (imageHashes as string[]).slice(0, 10).map((hash: string) => ({ hash }));
-            }
-
-            // Add videos
-            if (videoIds.length > 0) {
-                assetGroup.videos = (videoIds as string[]).slice(0, 10).map((id: string) => ({ video_id: id }));
-            }
-
-            const creativeAssetGroupsSpec = { groups: [assetGroup] };
-
-            // Build creative object with object_story_spec (lead asset reference)
-            const creativeObject: Record<string, unknown> = {
-                name: `${adName} - Creative`,
-                object_story_spec: {
-                    page_id: pageId,
-                    ...(instagramActorId && { instagram_user_id: instagramActorId }),
-                },
-                ...(instagramActorId && { instagram_user_id: instagramActorId }),
-            };
-
-            const objectStorySpec = creativeObject.object_story_spec as Record<string, unknown>;
-
-            if (firstVideoId && !firstImageHash) {
-                objectStorySpec.video_data = {
-                    video_id: firstVideoId,
-                    message: primaryTexts[0] || adName,
-                    ...(videoThumbnailUrl && { image_url: videoThumbnailUrl }),
-                    call_to_action: {
-                        type: callToAction,
-                        value: { link: destinationUrl },
-                    },
-                };
-            } else {
-                objectStorySpec.link_data = {
-                    link: destinationUrl,
-                    ...(firstImageHash && { image_hash: firstImageHash }),
-                    call_to_action: {
-                        type: callToAction,
-                        value: { link: destinationUrl },
-                    },
-                };
-            }
-
-            // Build degrees_of_freedom_spec for Advantage+ creative enhancements
-            const creativeFeatures = buildCreativeFeatures(enhancements, videoIds.length > 0);
-
-            if (Object.keys(creativeFeatures).length > 0) {
-                creativeObject.degrees_of_freedom_spec = {
-                    creative_features_spec: creativeFeatures,
-                };
-            }
-
-            // Add url_tags for tracking parameters
-            if (urlParameters) {
-                creativeObject.url_tags = urlParameters;
-            }
-
-            const adPayload = {
-                name: adName,
-                adset_id: adSetId,
-                status: status,
-                creative: JSON.stringify(creativeObject),
-                creative_asset_groups_spec: JSON.stringify(creativeAssetGroupsSpec),
-                ...(pixelId ? { tracking_specs: JSON.stringify([{ 'action.type': ['offsite_conversion'], fb_pixel: [pixelId] }]) } : {}),
-            };
-
-            logger.info('publish', 'Creating ad via creative_asset_groups_spec (flexible)', {
-                sid,
-                adType,
-                imageCount: imageHashes.length,
-                videoCount: videoIds.length,
-                primaryTextsCount: primaryTexts.length,
-                headlinesCount: headlines.length,
-                instagramActorId: instagramActorId || '(none)',
-            });
-
-            const adResponse = await fetch(
-                `${GRAPH_API_BASE}/${adAccountId}/ads`,
-                {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-                    body: new URLSearchParams({
-                        access_token: accessToken,
-                        ...adPayload,
-                    }),
-                }
-            );
-
-            const adData = await adResponse.json();
-
-            if (!adResponse.ok || adData.error) {
-                logger.error('publish', 'Ad creation error (flexible path)', { sid, metaError: serializeMetaError(adData), payload: adPayload });
-                return NextResponse.json(
-                    {
-                        error: adData.error?.message || 'Failed to create ad',
-                        errorType: adData.error?.type,
-                        errorCode: adData.error?.code,
-                        details: adData.error,
-                        fullResponse: adData,
-                    },
-                    { status: adResponse.status || 500 }
-                );
-            }
-
-            logger.info('publish', 'Ad created (flexible path)', { sid, adId: adData.id, adName });
-
-            return NextResponse.json({
-                success: true,
-                adId: adData.id,
-                adName,
-            });
+            return createCreativeThenAd({ accessToken, adAccountId, adSetId, adName, pixelId, creativePayload, label: adType, sid });
         }
 
+        // Unreachable: the type was checked above
+        return NextResponse.json({ error: 'Unknown ad type' }, { status: 400 });
+
     } catch (error) {
+        // A Graph error while checking videos (a rate limit, mostly) is
+        // passed on as Meta's envelope so the wizard can read its code
+        if (error instanceof MetaGraphError) {
+            logger.error('publish', 'Meta error while checking videos', { error: serializeError(error) });
+            return metaErrorResponse(
+                { error: { message: error.message, code: error.code, error_subcode: error.subcode } },
+                error.code === 190 || error.code === 102 ? 401 : 400,
+                'Failed to check the videos on Meta',
+            );
+        }
         logger.error('publish', 'Publish error', { error: serializeError(error) });
         return NextResponse.json(
-            { error: 'Failed to publish ad', details: String(error) },
+            { error: 'Failed to publish ad' },
             { status: 500 }
         );
     }

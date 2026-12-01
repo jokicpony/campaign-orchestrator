@@ -19,6 +19,16 @@ import {
 } from './types';
 import { logger, serializeError } from '@/lib/logger';
 import { GRAPH_API_BASE } from './constants';
+import { isMetaRateLimit } from './rateLimit';
+
+const MAX_GRAPH_PAGES = 50;
+
+function parsePurchaseRoas(entries?: Array<{ action_type?: string; value?: string }>): number | undefined {
+    if (!Array.isArray(entries) || entries.length === 0) return undefined;
+    const picked = entries.find(e => e.action_type === 'omni_purchase') ?? entries[0];
+    const n = parseFloat(picked?.value ?? '');
+    return Number.isFinite(n) && n > 0 ? n : undefined;
+}
 
 /**
  * Check if response is a Meta API error
@@ -53,19 +63,27 @@ export function isMetaTokenError(error: unknown): boolean {
 }
 
 /**
- * Make authenticated request to Meta Graph API
+ * Make authenticated request to Meta Graph API.
+ * Validates absolute paging.next URLs stay on https://graph.facebook.com and
+ * strips any embedded access_token query param since auth travels in the header.
  */
 async function graphFetch<T>(
     endpoint: string,
     accessToken: string,
     options?: RequestInit
 ): Promise<T> {
-    const url = endpoint.startsWith('http')
-        ? endpoint
-        : `${GRAPH_API_BASE}${endpoint}`;
+    let url: string;
+    if (endpoint.startsWith('http')) {
+        const parsed = new URL(endpoint);
+        if (parsed.protocol !== 'https:' || parsed.hostname !== 'graph.facebook.com') {
+            throw new Error('Refusing to follow non-Graph pagination URL');
+        }
+        parsed.searchParams.delete('access_token');
+        url = parsed.toString();
+    } else {
+        url = `${GRAPH_API_BASE}${endpoint}`;
+    }
 
-    // Token goes in the Authorization header, not the URL, so it can't leak
-    // into request logs. (Meta's paging.next URLs embed their own token.)
     const response = await fetch(url, {
         ...options,
         headers: {
@@ -73,9 +91,10 @@ async function graphFetch<T>(
             Authorization: `Bearer ${accessToken}`,
             ...options?.headers,
         },
+        signal: options?.signal ?? AbortSignal.timeout(30_000),
     });
 
-    const data = await response.json();
+    const data = await response.json().catch(() => null);
 
     if (isMetaError(data)) {
         logger.error('meta', 'API Error', { error: data.error });
@@ -86,11 +105,16 @@ async function graphFetch<T>(
         );
     }
 
+    if (!response.ok || !data) {
+        throw new MetaGraphError(`Meta API returned HTTP ${response.status}`, response.status);
+    }
+
     return data as T;
 }
 
 /**
- * Exchange short-lived token for long-lived token
+ * Exchange short-lived token for long-lived token (POST form body so neither
+ * client_secret nor fb_exchange_token appear in a URL string).
  */
 export async function exchangeForLongLivedToken(
     shortLivedToken: string,
@@ -104,14 +128,18 @@ export async function exchangeForLongLivedToken(
         fb_exchange_token: shortLivedToken,
     });
 
-    const response = await fetch(
-        `${GRAPH_API_BASE}/oauth/access_token?${params.toString()}`
-    );
+    const response = await fetch(`${GRAPH_API_BASE}/oauth/access_token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: params.toString(),
+        signal: AbortSignal.timeout(20_000),
+    });
 
-    const data = await response.json();
+    const data = await response.json().catch(() => ({}));
 
-    if (isMetaError(data)) {
-        throw new Error(`Token exchange failed: ${data.error.message}`);
+    if (!response.ok || isMetaError(data)) {
+        const msg = isMetaError(data) ? data.error.message : `HTTP ${response.status}`;
+        throw new Error(`Token exchange failed: ${msg}`);
     }
 
     return data as MetaTokenResponse;
@@ -153,7 +181,7 @@ export async function getAdAccounts(
     const accounts: MetaAdAccount[] = [];
     let nextUrl: string | null = '/me/adaccounts?fields=id,account_id,name,business_name,currency,timezone_id,timezone_name&limit=100';
 
-    while (nextUrl) {
+    for (let page = 0; nextUrl && page < MAX_GRAPH_PAGES; page++) {
         const result: AdAccountsResponse = await graphFetch<AdAccountsResponse>(nextUrl, accessToken);
 
         accounts.push(
@@ -198,6 +226,7 @@ export async function getTopPerformingAds(
         'ctr',
         'cpc',
         'reach',
+        'purchase_roas',
     ].join(',');
 
     const params = new URLSearchParams({
@@ -225,6 +254,7 @@ export async function getTopPerformingAds(
             ctr: string;
             cpc: string;
             reach: string;
+            purchase_roas?: Array<{ action_type?: string; value?: string }>;
         }>;
     }
 
@@ -246,6 +276,7 @@ export async function getTopPerformingAds(
         ctr: parseFloat(insight.ctr) || 0,
         cpc: parseFloat(insight.cpc) || 0,
         reach: parseInt(insight.reach) || 0,
+        roas: parsePurchaseRoas(insight.purchase_roas),
     }));
 }
 
@@ -262,6 +293,7 @@ interface AssetBreakdownInsight {
     spend: number;
     impressions: number;
     clicks: number;
+    roas?: number;
 }
 
 /**
@@ -269,6 +301,8 @@ interface AssetBreakdownInsight {
  * ({ text, id }); the plain-string form is tolerated defensively.
  */
 type BreakdownAssetValue = { id?: string; text?: string } | string;
+
+type NameFilterField = 'ad.name' | 'campaign.name';
 
 /**
  * Get insights with asset breakdown (body_asset or title_asset)
@@ -278,27 +312,31 @@ async function getInsightsWithAssetBreakdown(
     adAccountId: string,
     breakdown: 'body_asset' | 'title_asset',
     datePreset: string,
-    limit: number
+    limit: number,
+    /** Only ads whose ad or campaign name contains this (Meta filters, so every ad is searched). */
+    nameFilter?: { field: NameFilterField; value: string },
+    /** Throw instead of returning [] (so a filtered read can fall back). */
+    rethrow = false,
 ): Promise<AssetBreakdownInsight[]> {
-    const insightFields = [
-        'ad_id',
-        'ad_name',
-        'campaign_id',
-        'campaign_name',
-        'spend',
-        'impressions',
-        'clicks',
-    ].join(',');
-
-    const params = new URLSearchParams({
+    const buildParams = (includeRoas: boolean) => new URLSearchParams({
         level: 'ad',
-        fields: insightFields,
+        fields: [
+            'ad_id',
+            'ad_name',
+            'campaign_id',
+            'campaign_name',
+            'spend',
+            'impressions',
+            'clicks',
+            ...(includeRoas ? ['purchase_roas'] : []),
+        ].join(','),
         date_preset: datePreset,
         breakdowns: breakdown,
         sort: 'spend_descending',
         limit: limit.toString(),
         filtering: JSON.stringify([
-            { field: 'spend', operator: 'GREATER_THAN', value: '0' }
+            { field: 'spend', operator: 'GREATER_THAN', value: '0' },
+            ...(nameFilter ? [{ field: nameFilter.field, operator: 'CONTAIN', value: nameFilter.value }] : []),
         ]),
     });
 
@@ -313,14 +351,32 @@ async function getInsightsWithAssetBreakdown(
             spend: string;
             impressions: string;
             clicks: string;
+            purchase_roas?: Array<{ action_type?: string; value?: string }>;
         }>;
     }
 
     try {
-        const response = await graphFetch<BreakdownResponse>(
-            `/${adAccountId}/insights?${params.toString()}`,
-            accessToken
-        );
+        let response: BreakdownResponse;
+        try {
+            response = await graphFetch<BreakdownResponse>(
+                `/${adAccountId}/insights?${buildParams(true).toString()}`,
+                accessToken
+            );
+        } catch (err) {
+            // Never swallow token expiry or rate limits; only retry without
+            // purchase_roas if Meta rejects that field on asset breakdowns (code 100).
+            if (isMetaTokenError(err) || (err instanceof MetaGraphError && isMetaRateLimit(err.code))) {
+                throw err;
+            }
+            if (err instanceof MetaGraphError && err.code === 100 && /purchase_roas/i.test(err.message)) {
+                response = await graphFetch<BreakdownResponse>(
+                    `/${adAccountId}/insights?${buildParams(false).toString()}`,
+                    accessToken
+                );
+            } else {
+                throw err;
+            }
+        }
 
         logger.debug('meta', `${breakdown} breakdown`, { rowCount: response.data.length });
 
@@ -343,6 +399,7 @@ async function getInsightsWithAssetBreakdown(
                     spend: parseFloat(row.spend) || 0,
                     impressions: parseInt(row.impressions) || 0,
                     clicks: parseInt(row.clicks) || 0,
+                    roas: parsePurchaseRoas(row.purchase_roas),
                 };
             })
             .filter(row => row.assetId || row.assetText); // Only include rows with the asset breakdown
@@ -350,7 +407,10 @@ async function getInsightsWithAssetBreakdown(
         logger.debug('meta', `${breakdown} breakdown results`, { count: results.length });
         return results;
     } catch (error) {
-        logger.error('meta', `Failed to get ${breakdown} breakdown`, { error: serializeError(error) });
+        logger.error('meta', `Failed to get ${breakdown} breakdown`, { nameFilter, error: serializeError(error) });
+        if (isMetaTokenError(error) || (error instanceof MetaGraphError && isMetaRateLimit(error.code)) || rethrow) {
+            throw error;
+        }
         return [];
     }
 }
@@ -573,25 +633,38 @@ export async function getTopPerformers(
     accessToken: string,
     options: TopPerformersOptions
 ): Promise<MetaTopPerformer[]> {
-    const { adAccountId, datePreset = 'last_90d', limit = 200 } = options;
+    const { adAccountId, datePreset = 'last_90d', limit = 200, productFilter } = options;
 
-    // Step 1: Get insights with body_asset breakdown (primary text)
-    const bodyInsights = await getInsightsWithAssetBreakdown(
-        accessToken,
-        adAccountId,
-        'body_asset',
-        datePreset,
-        limit
-    );
-
-    // Step 2: Get insights with title_asset breakdown (headline)
-    const titleInsights = await getInsightsWithAssetBreakdown(
-        accessToken,
-        adAccountId,
-        'title_asset',
-        datePreset,
-        limit
-    );
+    // Steps 1–2: insights with body_asset (primary text) and title_asset
+    // (headline) breakdowns. With a product filter, Meta does the matching
+    // (ad name OR campaign name contains it), so every ad in the window is
+    // searched, not just the account's top spenders. Meta ANDs its filters,
+    // so the OR is two reads per breakdown, merged. If a filtered read fails,
+    // fall back to the unfiltered top spenders; the caller filters those too.
+    const filter = productFilter?.trim();
+    const readBreakdown = async (breakdown: 'body_asset' | 'title_asset'): Promise<AssetBreakdownInsight[]> => {
+        if (!filter) return getInsightsWithAssetBreakdown(accessToken, adAccountId, breakdown, datePreset, limit);
+        try {
+            const [byAd, byCampaign] = await Promise.all((['ad.name', 'campaign.name'] as const).map(field =>
+                getInsightsWithAssetBreakdown(accessToken, adAccountId, breakdown, datePreset, limit, { field, value: filter }, true)));
+            const seen = new Set<string>();
+            return [...byAd, ...byCampaign]
+                .filter(row => {
+                    const key = `${row.adId}:${row.assetId}:${row.assetText ?? ''}`;
+                    if (seen.has(key)) return false;
+                    seen.add(key);
+                    return true;
+                })
+                .sort((a, b) => b.spend - a.spend);
+        } catch (err) {
+            if (isMetaTokenError(err) || (err instanceof MetaGraphError && isMetaRateLimit(err.code))) {
+                throw err;
+            }
+            logger.warn('meta', 'Filtered top performers read failed; using the top spenders instead', { breakdown });
+            return getInsightsWithAssetBreakdown(accessToken, adAccountId, breakdown, datePreset, limit);
+        }
+    };
+    const [bodyInsights, titleInsights] = await Promise.all([readBreakdown('body_asset'), readBreakdown('title_asset')]);
 
     // Step 3: Collect ad IDs whose asset text wasn't returned inline — only
     // those need their creative fetched to resolve the asset ID to text
@@ -630,6 +703,7 @@ export async function getTopPerformers(
                 impressions: insight.impressions,
                 clicks: insight.clicks,
                 ctr: insight.impressions > 0 ? (insight.clicks / insight.impressions) * 100 : 0,
+                ...(insight.roas !== undefined && { roas: insight.roas }),
             });
         }
     });
@@ -657,14 +731,16 @@ export async function getTopPerformers(
                 impressions: insight.impressions,
                 clicks: insight.clicks,
                 ctr: insight.impressions > 0 ? (insight.clicks / insight.impressions) * 100 : 0,
+                ...(insight.roas !== undefined && { roas: insight.roas }),
             });
         }
     });
 
     logger.info('meta', `Resolved ${results.length} results from asset breakdowns`);
 
-    // Step 6: If no asset breakdowns found, fall back to ad-level query
-    if (results.length === 0) {
+    // Step 6: If no asset breakdowns found AND no product filter was given, fall back to ad-level query.
+    // A zero-match productFilter legitimately has 0 results and must not hammer Meta with 200 creative lookups.
+    if (results.length === 0 && !filter) {
         logger.info('meta', 'Falling back to ad-level query — no asset breakdowns found');
         const insights = await getTopPerformingAds(accessToken, options);
         const adIds = insights.map(i => i.adId);
@@ -693,18 +769,6 @@ export async function getTopPerformers(
     results.sort((a, b) => b.spend - a.spend);
 
     return results;
-}
-
-/**
- * Check if a token is still valid
- */
-export async function validateToken(accessToken: string): Promise<boolean> {
-    try {
-        await getUserInfo(accessToken);
-        return true;
-    } catch {
-        return false;
-    }
 }
 
 // ============================================================================
@@ -737,7 +801,7 @@ export async function getPages(accessToken: string): Promise<MetaPage[]> {
     // them into the client (the connection metadata travels to the browser).
     let nextUrl: string | null = '/me/accounts?fields=id,name,instagram_business_account&limit=100';
 
-    while (nextUrl) {
+    for (let page = 0; nextUrl && page < MAX_GRAPH_PAGES; page++) {
         const result: PagesResponse = await graphFetch<PagesResponse>(nextUrl, accessToken);
 
         pages.push(
@@ -787,7 +851,7 @@ export async function getCampaigns(
 
     let nextUrl: string | null = `/${adAccountId}/campaigns?fields=id,name,status,objective,daily_budget,lifetime_budget,special_ad_categories&filtering=${encodeURIComponent(filtering)}&limit=100`;
 
-    while (nextUrl) {
+    for (let page = 0; nextUrl && page < MAX_GRAPH_PAGES; page++) {
         const result: CampaignsResponse = await graphFetch<CampaignsResponse>(nextUrl, accessToken);
 
         campaigns.push(
@@ -843,7 +907,7 @@ export async function getAdSets(
 
     let nextUrl: string | null = `/${campaignId}/adsets?fields=id,name,campaign_id,status,daily_budget,lifetime_budget,optimization_goal,billing_event&filtering=${encodeURIComponent(filtering)}&limit=100`;
 
-    while (nextUrl) {
+    for (let page = 0; nextUrl && page < MAX_GRAPH_PAGES; page++) {
         const result: AdSetsResponse = await graphFetch<AdSetsResponse>(nextUrl, accessToken);
 
         adSets.push(

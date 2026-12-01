@@ -8,11 +8,11 @@ while.
 
 You'll need your own instance to test against: for UI work, at least a
 Firebase project with the rules deployed and Google sign-in on
-([docs/SETUP.md](docs/SETUP.md) steps 1–3); for anything touching Meta or AI
-generation, the whole setup — those need the server's secret store, which works
-on your production deployment or locally with ADC that can read Firestore
-(everything publishes paused). Then follow "Local development" in the
-[README](README.md).
+([docs/SETUP.md](docs/SETUP.md) steps 1–3); for the Copywriter, `GEMINI_API_KEY`
+in `.env.local`; for anything touching Meta, the whole setup — Meta routes need
+the server's secret store, which works on your production deployment or locally
+with ADC that can read Firestore (everything publishes paused). Then follow
+"Local development" in the [README](README.md).
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) explains how the pieces connect,
 [docs/META_API.md](docs/META_API.md) what is sent to Meta, and
@@ -26,7 +26,7 @@ There's no CI; please run these locally:
 ```bash
 npm run lint
 npx tsc --noEmit
-npm test          # offline checks for multi-media stacking and payloads
+npm test          # 7 offline suites: multi-media, copywriter, top performers, ids, palette, retention, ready check
 npm run build
 ```
 
@@ -37,7 +37,10 @@ Depending on what you touched:
   and what you checked in Ads Manager. For payload changes, a
   `scripts/probe-multi-media.mts validate` run (Meta checks the payload,
   creates nothing) is a good first step.
-- **Multi-media stacking or naming:** add cases to `scripts/test-multi-media.mts`.
+- **Multi-media stacking, naming, or single-ad sizing:** add cases to
+  `scripts/test-multi-media.mts`.
+- **Copywriter prompts, page parsing, or usage math:** add cases to
+  `scripts/test-copywriter.mts`.
 - **Auth, tokens or `firestore.rules`:** keep the model in
   [SECURITY.md](SECURITY.md) intact — no tokens or keys in the browser or in
   request bodies, no service-account key files, gates fail closed.

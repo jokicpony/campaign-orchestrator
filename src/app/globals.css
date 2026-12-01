@@ -4,10 +4,10 @@
 :root {
   --background: #0a0a0b;
   --background-secondary: #141416;
-  --background-tertiary: #1a1a1e;
+  --background-tertiary: #1d1d23;
   --foreground: #fafafa;
-  --foreground-muted: #a1a1aa;
-  --foreground-subtle: #71717a;
+  --foreground-muted: #b6b6c0;
+  --foreground-subtle: #8b8b97;
 
   /* Accent colors */
   --accent-primary: #6366f1;
@@ -19,11 +19,11 @@
 
   /* Surface colors */
   --surface-secondary: #141416;
-  --surface-tertiary: #1a1a1e;
+  --surface-tertiary: #1d1d23;
 
   /* Borders */
-  --border: #27272a;
-  --border-hover: #3f3f46;
+  --border: #2e2e36;
+  --border-hover: #474752;
 
   /* Drop zone states */
   --drop-zone-empty: #1e1e22;
@@ -94,4 +94,15 @@ body {
 /* Selection styling */
 ::selection {
   background: rgba(99, 102, 241, 0.3);
+}
+/* Ready check: the field a "to fix" item jumps to flashes briefly */
+.issue-flash {
+  animation: issue-flash 1.4s ease-out;
+}
+@keyframes issue-flash {
+  0%, 50% { box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.7); }
+  100% { box-shadow: 0 0 0 3px rgba(251, 191, 36, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .issue-flash { animation: none; box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.7); }
 }

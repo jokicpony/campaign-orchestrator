@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { logger, serializeError } from '@/lib/logger';
+import { isDriveFileId } from '@/lib/server/ids';
+import { VIDEO_PROXY_SESSION_COOKIE, verifyVideoProxySession } from '@/lib/server/videoProxySession';
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 
@@ -30,6 +32,17 @@ export async function GET(request: NextRequest) {
             );
         }
 
+        // Require an HttpOnly team-auth session cookie minted by
+        // POST /api/video-proxy/session (requireAuth) so this route cannot be
+        // used as an unauthenticated Drive bandwidth proxy.
+        const sessionUid = verifyVideoProxySession(request.cookies.get(VIDEO_PROXY_SESSION_COOKIE)?.value);
+        if (!sessionUid) {
+            return NextResponse.json(
+                { error: 'Unauthorized — sign in and retry' },
+                { status: 401 }
+            );
+        }
+
         const { searchParams } = new URL(request.url);
         const fileId = searchParams.get('fileId');
         const token = request.cookies.get('mco_drive_token')?.value;
@@ -40,12 +53,16 @@ export async function GET(request: NextRequest) {
                 { status: 400 }
             );
         }
+        if (!isDriveFileId(fileId)) {
+            return NextResponse.json({ error: 'Invalid fileId' }, { status: 400 });
+        }
 
         // First, get file metadata for content type and size
         const metaResponse = await fetch(
             `${DRIVE_API_BASE}/files/${fileId}?fields=mimeType,size&supportsAllDrives=true`,
             {
                 headers: { Authorization: `Bearer ${token}` },
+                signal: AbortSignal.timeout(15_000),
             }
         );
 
@@ -63,7 +80,12 @@ export async function GET(request: NextRequest) {
         }
 
         const metadata = await metaResponse.json();
-        const contentType = metadata.mimeType || 'video/mp4';
+        // Serve only media types. Anything else (an HTML or SVG file someone
+        // put in Drive) must never render as a page on the app's own origin.
+        const mimeType = typeof metadata.mimeType === 'string' && metadata.mimeType ? metadata.mimeType : 'video/mp4';
+        const contentType = mimeType.startsWith('video/') || /^image\/(jpeg|png|gif|webp)$/.test(mimeType)
+            ? mimeType
+            : 'application/octet-stream';
         const fileSize = parseInt(metadata.size || '0', 10);
 
         // Build headers for the Drive download request
@@ -95,6 +117,7 @@ export async function GET(request: NextRequest) {
             'Content-Type': contentType,
             'Accept-Ranges': 'bytes',
             'Cache-Control': 'private, max-age=3600',
+            'X-Content-Type-Options': 'nosniff',
         };
 
         // For range requests, forward the content-range header

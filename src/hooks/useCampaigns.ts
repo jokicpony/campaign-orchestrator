@@ -10,8 +10,11 @@ import {
     acquireLock,
     releaseLock,
     refreshLock,
+    markCampaignOpened,
+    setCampaignPosition,
 } from '@/lib/firebase';
 import { Campaign } from '@/types';
+import { authedFetch } from '@/lib/api/authedFetch';
 
 // ============================================
 // Types
@@ -40,11 +43,31 @@ interface UseCampaignsReturn {
     archiveCampaign: (id: string) => Promise<void>;
     restoreCampaign: (id: string) => Promise<void>;
     renameCampaign: (id: string, newName: string) => Promise<void>;
-    updateCampaign: (updates: Partial<Campaign>) => Promise<void>;
+    updateCampaign: (updates: Partial<Campaign>, targetCampaignId?: string) => Promise<void>;
     reorderCampaigns: (reorderedCampaigns: Campaign[]) => Promise<void>;
 
     // Refresh
     refreshCampaigns: () => Promise<void>;
+}
+
+// The campaign you last had open, per browser, so a reload reopens it.
+// Storage can be missing or blocked (private windows); then the first tab opens.
+const LAST_CAMPAIGN_KEY = 'mco_last_campaign';
+
+function readLastCampaign(): string | null {
+    try {
+        return window.localStorage.getItem(LAST_CAMPAIGN_KEY);
+    } catch {
+        return null;
+    }
+}
+
+function rememberCampaign(id: string): void {
+    try {
+        window.localStorage.setItem(LAST_CAMPAIGN_KEY, id);
+    } catch {
+        // Not remembered; nothing else depends on it.
+    }
 }
 
 // ============================================
@@ -63,12 +86,19 @@ export function useCampaigns(): UseCampaignsReturn {
     const [isLocked, setIsLocked] = useState(false);
     const [lockedBy, setLockedBy] = useState<string | null>(null);
 
-    // Refs for lock refresh interval
+    // Refs for lock management
     const lockRefreshInterval = useRef<NodeJS.Timeout | null>(null);
+    // Only the campaign id this client actually locked — prevents a viewer of
+    // a teammate's locked campaign from clearing their lock when switching tabs.
+    const heldLockIdRef = useRef<string | null>(null);
+    const activeCampaignIdRef = useRef<string | null>(null);
+    useEffect(() => { activeCampaignIdRef.current = activeCampaignId; }, [activeCampaignId]);
 
     // Save queue refs — prevents overlapping Firestore writes
-    const saveInProgressRef = useRef(false);
-    const pendingQueueRef = useRef<Partial<Campaign>>({});
+    const saveDrainPromiseRef = useRef<Promise<void> | null>(null);
+    // Pending updates per campaign id, so a save that's retried or still in
+    // flight after you switch campaigns lands in the campaign it came from.
+    const pendingQueueRef = useRef<Map<string, Partial<Campaign>>>(new Map());
 
     // Get active campaign (only non-archived)
     const activeCampaigns = campaigns.filter(c => c.archiveStatus !== 'archived');
@@ -76,14 +106,92 @@ export function useCampaigns(): UseCampaignsReturn {
     const activeCampaign = activeCampaigns.find(c => c.id === activeCampaignId) || null;
 
     // ============================================
+    // Lock Management
+    // ============================================
+
+    const clearLockRefresh = useCallback(() => {
+        if (lockRefreshInterval.current) {
+            clearInterval(lockRefreshInterval.current);
+            lockRefreshInterval.current = null;
+        }
+    }, []);
+
+    const tryAcquireLock = useCallback(async (campaignId: string) => {
+        if (!user) return false;
+        clearLockRefresh();
+        try {
+            const result = await acquireLock(campaignId, user.uid, user.displayName || undefined);
+            // Ignore stale result if the user already switched away
+            if (activeCampaignIdRef.current && activeCampaignIdRef.current !== campaignId) {
+                if (result.success) {
+                    releaseLock(campaignId, user.uid).catch(() => {});
+                }
+                return false;
+            }
+            if (result.success) {
+                heldLockIdRef.current = campaignId;
+                setIsLocked(false);
+                setLockedBy(null);
+
+                lockRefreshInterval.current = setInterval(async () => {
+                    try {
+                        const stillHeld = await refreshLock(campaignId, user.uid);
+                        if (!stillHeld && heldLockIdRef.current === campaignId) {
+                            heldLockIdRef.current = null;
+                            clearLockRefresh();
+                        }
+                    } catch (err) {
+                        console.error('Failed to refresh lock:', err);
+                    }
+                }, 2 * 60 * 1000);
+
+                return true;
+            } else {
+                heldLockIdRef.current = null;
+                setIsLocked(true);
+                setLockedBy(result.lockedByName || result.lockedBy || 'Another user');
+                return false;
+            }
+        } catch (err) {
+            console.error('Failed to acquire lock:', err);
+            return false;
+        }
+    }, [user, clearLockRefresh]);
+
+    const releaseCurrentLock = useCallback(async () => {
+        clearLockRefresh();
+        const heldId = heldLockIdRef.current;
+        heldLockIdRef.current = null;
+        if (heldId && user) {
+            try {
+                await releaseLock(heldId, user.uid);
+            } catch (err) {
+                console.error('Failed to release lock:', err);
+            }
+        }
+        setIsLocked(false);
+        setLockedBy(null);
+    }, [user, clearLockRefresh]);
+
+    // Release lock timer on unmount
+    useEffect(() => {
+        return () => {
+            clearLockRefresh();
+        };
+    }, [clearLockRefresh]);
+
+    // ============================================
     // Load Campaigns
     // ============================================
 
-    const refreshCampaigns = useCallback(async () => {
+    const refreshCampaigns = useCallback(async (): Promise<string | null> => {
         if (!user) {
             setCampaigns([]);
+            setActiveCampaignId(null);
+            setIsLocked(false);
+            setLockedBy(null);
             setLoading(false);
-            return;
+            return null;
         }
 
         try {
@@ -91,25 +199,58 @@ export function useCampaigns(): UseCampaignsReturn {
             const loadedCampaigns = await listAllCampaigns();
             setCampaigns(loadedCampaigns);
 
-            // If no active campaign, select the first one (or none if empty)
-            if (!activeCampaignId && loadedCampaigns.length > 0) {
-                setActiveCampaignId(loadedCampaigns[0].id);
-            } else if (activeCampaignId && !loadedCampaigns.find(c => c.id === activeCampaignId)) {
-                // Active campaign was deleted, switch to first
-                setActiveCampaignId(loadedCampaigns.length > 0 ? loadedCampaigns[0].id : null);
-            }
+            // Open a campaign that has a tab: the one already open, else the one
+            // you last had open, else the first. Archived campaigns have no tab,
+            // so picking one left the page on "Select a campaign".
+            const open = loadedCampaigns.filter(c => c.archiveStatus !== 'archived');
+            const current = activeCampaignIdRef.current;
+            const hasTab = (id: string | null) => !!id && open.some(c => c.id === id);
+            const chosen = hasTab(current)
+                ? current!
+                : (hasTab(readLastCampaign()) ? readLastCampaign()! : open[0]?.id ?? null);
+            setActiveCampaignId(chosen);
+            activeCampaignIdRef.current = chosen;
+            return chosen;
         } catch (err) {
             console.error('Failed to load campaigns:', err);
             setError('Failed to load campaigns');
+            return null;
         } finally {
             setLoading(false);
         }
-    }, [user, activeCampaignId]);
-
-    // Load on mount and when user changes
-    useEffect(() => {
-        refreshCampaigns();
     }, [user]);
+
+    // Load campaigns on user change, acquire the initial lock, mark the opened
+    // campaign active, and only then run the once-a-day idle campaign cleanup
+    // (so reopening an old campaign isn't raced by cleanup).
+    useEffect(() => {
+        let cancelled = false;
+        (async () => {
+            const initialId = await refreshCampaigns();
+            if (cancelled || !user) return;
+            if (initialId) {
+                rememberCampaign(initialId);
+                await Promise.all([
+                    tryAcquireLock(initialId),
+                    markCampaignOpened(initialId)
+                        .then(() => {
+                            if (cancelled) return;
+                            const openedAt = new Date();
+                            setCampaigns(prev => prev.map(c => (c.id === initialId ? { ...c, lastOpenedAt: openedAt } : c)));
+                        })
+                        .catch(err => console.error('Failed to mark campaign opened:', err)),
+                ]);
+            }
+            if (cancelled) return;
+            authedFetch('/api/campaigns/cleanup', { method: 'POST' })
+                .then(res => (res.ok ? res.json() : null))
+                .then((body: { deleted?: number } | null) => {
+                    if (!cancelled && body?.deleted) refreshCampaigns();
+                })
+                .catch(() => { /* a later sign-in tries again */ });
+        })();
+        return () => { cancelled = true; };
+    }, [user, refreshCampaigns, tryAcquireLock]);
 
     // Auto-dismiss error messages after 5 seconds
     useEffect(() => {
@@ -119,55 +260,12 @@ export function useCampaigns(): UseCampaignsReturn {
         }
     }, [error]);
 
-    // ============================================
-    // Lock Management
-    // ============================================
-
-    const tryAcquireLock = useCallback(async (campaignId: string) => {
-        if (!user) return false;
-
-        const result = await acquireLock(campaignId, user.uid, user.displayName || undefined);
-        if (result.success) {
-            setIsLocked(false);
-            setLockedBy(null);
-
-            // Start refresh interval (every 2 minutes)
-            if (lockRefreshInterval.current) {
-                clearInterval(lockRefreshInterval.current);
-            }
-            lockRefreshInterval.current = setInterval(async () => {
-                await refreshLock(campaignId, user.uid);
-            }, 2 * 60 * 1000);
-
-            return true;
-        } else {
-            setIsLocked(true);
-            // Prefer display name, fallback to userId, then generic message
-            setLockedBy(result.lockedByName || result.lockedBy || 'Another user');
-            return false;
-        }
-    }, [user]);
-
-    const releaseCurrentLock = useCallback(async () => {
-        if (lockRefreshInterval.current) {
-            clearInterval(lockRefreshInterval.current);
-            lockRefreshInterval.current = null;
-        }
-        if (activeCampaignId) {
-            await releaseLock(activeCampaignId);
-        }
-        setIsLocked(false);
-        setLockedBy(null);
-    }, [activeCampaignId]);
-
-    // Release lock on unmount
-    useEffect(() => {
-        return () => {
-            if (lockRefreshInterval.current) {
-                clearInterval(lockRefreshInterval.current);
-            }
-            // Note: Can't await in cleanup, but the lock will expire anyway
-        };
+    const markOpened = useCallback((campaignId: string) => {
+        rememberCampaign(campaignId);
+        const openedAt = new Date();
+        markCampaignOpened(campaignId)
+            .then(() => setCampaigns(prev => prev.map(c => (c.id === campaignId ? { ...c, lastOpenedAt: openedAt } : c))))
+            .catch(err => console.error('Failed to mark campaign opened:', err));
     }, []);
 
     // ============================================
@@ -175,15 +273,13 @@ export function useCampaigns(): UseCampaignsReturn {
     // ============================================
 
     const selectCampaign = useCallback(async (id: string) => {
-        // Release current lock
+        if (id === activeCampaignIdRef.current) return;
         await releaseCurrentLock();
-
-        // Set new active campaign
         setActiveCampaignId(id);
-
-        // Try to acquire lock on new campaign
+        activeCampaignIdRef.current = id;
+        markOpened(id);
         await tryAcquireLock(id);
-    }, [releaseCurrentLock, tryAcquireLock]);
+    }, [releaseCurrentLock, tryAcquireLock, markOpened]);
 
     const addCampaign = useCallback(async (name?: string): Promise<Campaign | null> => {
         if (!user) {
@@ -195,14 +291,15 @@ export function useCampaigns(): UseCampaignsReturn {
             setSaving(true);
             setError(null);
 
+            await releaseCurrentLock();
             const campaignName = name || `Campaign ${campaigns.length + 1}`;
             const newCampaign = await createCampaign(user.uid, campaignName);
 
-            // Add to local state
             setCampaigns(prev => [newCampaign, ...prev]);
             setActiveCampaignId(newCampaign.id);
+            activeCampaignIdRef.current = newCampaign.id;
+            rememberCampaign(newCampaign.id);
 
-            // Acquire lock
             await tryAcquireLock(newCampaign.id);
 
             return newCampaign;
@@ -213,10 +310,14 @@ export function useCampaigns(): UseCampaignsReturn {
         } finally {
             setSaving(false);
         }
-    }, [user, campaigns.length, tryAcquireLock]);
+    }, [user, campaigns.length, releaseCurrentLock, tryAcquireLock]);
 
     const closeCampaign = useCallback(async (id: string) => {
         if (campaigns.length <= 1) return;
+        if (id === activeCampaignId && isLocked) {
+            setError('Campaign is locked by another user');
+            return;
+        }
 
         try {
             setSaving(true);
@@ -224,14 +325,18 @@ export function useCampaigns(): UseCampaignsReturn {
             // If closing active campaign, release lock and switch
             if (id === activeCampaignId) {
                 await releaseCurrentLock();
-                const remaining = campaigns.filter(c => c.id !== id);
-                setActiveCampaignId(remaining[0]?.id || null);
-                if (remaining[0]) {
-                    await tryAcquireLock(remaining[0].id);
+                const remaining = activeCampaigns.filter(c => c.id !== id);
+                const nextId = remaining[0]?.id || null;
+                setActiveCampaignId(nextId);
+                activeCampaignIdRef.current = nextId;
+                if (nextId) {
+                    markOpened(nextId);
+                    await tryAcquireLock(nextId);
                 }
             }
 
-            // Delete from Firestore
+            // Delete from Firestore, and drop any save still queued for it
+            pendingQueueRef.current.delete(id);
             await deleteCampaignInFirestore(id);
 
             // Update local state
@@ -242,14 +347,17 @@ export function useCampaigns(): UseCampaignsReturn {
         } finally {
             setSaving(false);
         }
-    }, [campaigns, activeCampaignId, releaseCurrentLock, tryAcquireLock]);
+    }, [campaigns, activeCampaigns, activeCampaignId, isLocked, releaseCurrentLock, tryAcquireLock, markOpened]);
 
     const renameCampaign = useCallback(async (id: string, newName: string) => {
+        if (id === activeCampaignId && isLocked) {
+            setError('Campaign is locked by another user');
+            return;
+        }
         try {
             setSaving(true);
             await updateCampaignInFirestore(id, { name: newName });
 
-            // Update local state
             setCampaigns(prev =>
                 prev.map(c => (c.id === id ? { ...c, name: newName } : c))
             );
@@ -259,77 +367,79 @@ export function useCampaigns(): UseCampaignsReturn {
         } finally {
             setSaving(false);
         }
-    }, []);
+    }, [activeCampaignId, isLocked]);
 
-    const updateCampaign = useCallback(async (updates: Partial<Campaign>) => {
-        if (!activeCampaignId) return;
-        if (isLocked) {
+    const updateCampaign = useCallback(async (updates: Partial<Campaign>, targetCampaignId?: string) => {
+        const targetId = targetCampaignId ?? activeCampaignIdRef.current;
+        if (!targetId) return;
+        if (targetId === activeCampaignIdRef.current && isLocked) {
             setError('Campaign is locked by another user');
             return;
         }
 
-        // Merge new updates into the pending queue
-        pendingQueueRef.current = { ...pendingQueueRef.current, ...updates };
+        // Merge new updates into this campaign's pending batch
+        const queue = pendingQueueRef.current;
+        queue.set(targetId, { ...queue.get(targetId), ...updates });
 
-        // If a save is already in flight, the queued updates
-        // will be flushed when it completes — don't start another write
-        if (saveInProgressRef.current) return;
-
-        // Drain the queue: process batches sequentially until empty
-        while (Object.keys(pendingQueueRef.current).length > 0) {
-            saveInProgressRef.current = true;
-            const batch = pendingQueueRef.current;
-            pendingQueueRef.current = {};
-
-            try {
-                setSaving(true);
-
-                // Write to Firestore
-                await updateCampaignInFirestore(activeCampaignId, batch);
-
-                // Update local state
-                setCampaigns(prev =>
-                    prev.map(c =>
-                        c.id === activeCampaignId
-                            ? { ...c, ...batch, updatedAt: new Date() }
-                            : c
-                    )
-                );
-            } catch (err) {
-                // Re-queue failed updates so they aren't lost
-                pendingQueueRef.current = { ...batch, ...pendingQueueRef.current };
-                console.error('Failed to update campaign:', err);
-                setError('Save failed — retrying on next change');
-                // Break out to avoid infinite retry loop;
-                // the next user edit will trigger a retry
-                break;
-            } finally {
-                saveInProgressRef.current = false;
-                setSaving(Object.keys(pendingQueueRef.current).length > 0);
-            }
+        // If a drain loop is already running, await it (it will pick up our batch)
+        if (saveDrainPromiseRef.current) {
+            await saveDrainPromiseRef.current;
+            return;
         }
-    }, [activeCampaignId, isLocked]);
+
+        // Drain the queue one campaign's batch at a time. A batch that fails stays
+        // queued for the next change and doesn't hold up the other campaigns.
+        const drain = (async () => {
+            const failed = new Set<string>();
+            for (;;) {
+                const id = [...queue.keys()].find(k => !failed.has(k));
+                if (!id) break;
+                const batch = queue.get(id)!;
+                queue.delete(id);
+
+                try {
+                    setSaving(true);
+                    await updateCampaignInFirestore(id, batch);
+                    setCampaigns(prev =>
+                        prev.map(c => (c.id === id ? { ...c, ...batch, updatedAt: new Date() } : c))
+                    );
+                } catch (err) {
+                    queue.set(id, { ...batch, ...queue.get(id) });
+                    failed.add(id);
+                    console.error('Failed to update campaign:', err);
+                    setError('Save failed — retrying on next change');
+                } finally {
+                    setSaving(queue.size > 0);
+                }
+            }
+        })();
+
+        saveDrainPromiseRef.current = drain;
+        try {
+            await drain;
+        } finally {
+            saveDrainPromiseRef.current = null;
+        }
+    }, [isLocked]);
 
     // Reorder campaigns (for drag-and-drop tabs)
     const reorderCampaigns = useCallback(async (reorderedCampaigns: Campaign[]) => {
-        // Update local state immediately for smooth UX
         setCampaigns(reorderedCampaigns);
-
-        // Persist order to Firestore by setting position field
         try {
             await Promise.all(
-                reorderedCampaigns.map((campaign, index) =>
-                    updateCampaignInFirestore(campaign.id, { position: index })
-                )
+                reorderedCampaigns.map((campaign, index) => setCampaignPosition(campaign.id, index))
             );
         } catch (err) {
             console.error('Failed to persist campaign order:', err);
-            // Don't set error - order is still correct locally
         }
     }, []);
 
     // Archive a campaign
     const archiveCampaign = useCallback(async (id: string) => {
+        if (id === activeCampaignId && isLocked) {
+            setError('Campaign is locked by another user');
+            return;
+        }
         try {
             setSaving(true);
 
@@ -337,23 +447,24 @@ export function useCampaigns(): UseCampaignsReturn {
             if (id === activeCampaignId) {
                 await releaseCurrentLock();
                 const remaining = activeCampaigns.filter(c => c.id !== id);
-                setActiveCampaignId(remaining[0]?.id || null);
-                if (remaining[0]) {
-                    await tryAcquireLock(remaining[0].id);
+                const nextId = remaining[0]?.id || null;
+                setActiveCampaignId(nextId);
+                activeCampaignIdRef.current = nextId;
+                if (nextId) {
+                    markOpened(nextId);
+                    await tryAcquireLock(nextId);
                 }
             }
 
-            // Update in Firestore
             await updateCampaignInFirestore(id, {
                 archiveStatus: 'archived',
                 archivedAt: new Date().toISOString(),
             });
 
-            // Update local state
             setCampaigns(prev =>
                 prev.map(c =>
                     c.id === id
-                        ? { ...c, archiveStatus: 'archived' as const, archivedAt: new Date().toISOString() }
+                        ? { ...c, archiveStatus: 'archived' as const, archivedAt: new Date().toISOString(), updatedAt: new Date() }
                         : c
                 )
             );
@@ -363,23 +474,19 @@ export function useCampaigns(): UseCampaignsReturn {
         } finally {
             setSaving(false);
         }
-    }, [activeCampaignId, activeCampaigns, releaseCurrentLock, tryAcquireLock]);
+    }, [activeCampaignId, activeCampaigns, isLocked, releaseCurrentLock, tryAcquireLock, markOpened]);
 
     // Restore an archived campaign
     const restoreCampaign = useCallback(async (id: string) => {
         try {
             setSaving(true);
-
-            // Update in Firestore (use deleteField pattern by omitting archivedAt)
             await updateCampaignInFirestore(id, {
                 archiveStatus: 'active',
             });
-
-            // Update local state
             setCampaigns(prev =>
                 prev.map(c =>
                     c.id === id
-                        ? { ...c, archiveStatus: 'active' as const, archivedAt: undefined }
+                        ? { ...c, archiveStatus: 'active' as const, archivedAt: undefined, updatedAt: new Date() }
                         : c
                 )
             );
@@ -390,6 +497,10 @@ export function useCampaigns(): UseCampaignsReturn {
             setSaving(false);
         }
     }, []);
+
+    const refreshCampaignsVoid = useCallback(async () => {
+        await refreshCampaigns();
+    }, [refreshCampaigns]);
 
     return {
         campaigns: activeCampaigns,
@@ -409,6 +520,6 @@ export function useCampaigns(): UseCampaignsReturn {
         renameCampaign,
         updateCampaign,
         reorderCampaigns,
-        refreshCampaigns,
+        refreshCampaigns: refreshCampaignsVoid,
     };
 }

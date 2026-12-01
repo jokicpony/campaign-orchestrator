@@ -53,3 +53,58 @@ export async function deleteMetaToken(uid: string): Promise<void> {
         { merge: true }
     );
 }
+
+/**
+ * Write non-secret Meta connection metadata (`users/{uid}/integrations/meta`)
+ * directly from the server inside the OAuth callback so the browser never
+ * writes an unsigned URL fragment into Firestore. Preserves the user's prior
+ * ad-account / Page selection (or the team's default ad account) when still
+ * present in the freshly fetched lists.
+ */
+export async function setMetaConnectionMetadata(
+    uid: string,
+    connection: {
+        tokenExpiresAt: string;
+        userId: string;
+        userName: string;
+        adAccounts: { id: string }[];
+        selectedAdAccountId: string | null;
+        pages: { id: string }[];
+        selectedPageId: string | null;
+        connectedAt: string;
+    },
+): Promise<void> {
+    const db = getServerFirestore();
+    const docRef = db.collection('users').doc(uid).collection('integrations').doc('meta');
+
+    const [existingSnap, globalSnap] = await Promise.all([
+        docRef.get().catch(() => null),
+        db.collection('settings').doc('global').get().catch(() => null),
+    ]);
+
+    const existing = existingSnap?.exists ? existingSnap.data() : null;
+    const globalDefaultAccount = globalSnap?.exists
+        ? (globalSnap.get('defaultAdAccountId') as string | undefined)
+        : undefined;
+
+    const accountIds = new Set(connection.adAccounts.map(a => a.id));
+    const pageIds = new Set(connection.pages.map(p => p.id));
+
+    const prevAccount = typeof existing?.selectedAdAccountId === 'string' ? existing.selectedAdAccountId : null;
+    const prevPage = typeof existing?.selectedPageId === 'string' ? existing.selectedPageId : null;
+
+    const selectedAdAccountId =
+        (prevAccount && accountIds.has(prevAccount) && prevAccount)
+        || (globalDefaultAccount && accountIds.has(globalDefaultAccount) && globalDefaultAccount)
+        || connection.selectedAdAccountId;
+
+    const selectedPageId =
+        (prevPage && pageIds.has(prevPage) && prevPage)
+        || connection.selectedPageId;
+
+    await docRef.set({
+        ...connection,
+        selectedAdAccountId,
+        selectedPageId,
+    });
+}

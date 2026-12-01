@@ -1,19 +1,29 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { exchangeForLongLivedToken, getUserInfo, getAdAccounts, getPages } from '@/lib/meta/client';
 import { GRAPH_API_BASE } from '@/lib/meta/constants';
-import { setMetaToken } from '@/lib/server/metaTokenStore';
+import { setMetaConnectionMetadata, setMetaToken } from '@/lib/server/metaTokenStore';
+import { readOAuthState } from '@/lib/server/oauthState';
 import { logger, serializeError } from '@/lib/logger';
 
 const STATE_COOKIE = 'meta_oauth_state';
-const UID_COOKIE = 'meta_oauth_uid';
+// Set by builds before Nov 2026; cleared on the way out, never read.
+const LEGACY_UID_COOKIE = 'meta_oauth_uid';
+
+function appOrigin(request: NextRequest): string {
+    const configured = process.env.META_REDIRECT_URI || process.env.NEXT_PUBLIC_APP_URL;
+    if (configured) {
+        try { return new URL(configured).origin; } catch { /* fall back to request */ }
+    }
+    return new URL(request.url).origin;
+}
 
 /** Redirect back to the app with an error message and clear the state cookie. */
 function errorRedirect(request: NextRequest, message: string): NextResponse {
     const response = NextResponse.redirect(
-        new URL(`/?meta_error=${encodeURIComponent(message)}`, request.url)
+        new URL(`/?meta_error=${encodeURIComponent(message)}`, appOrigin(request))
     );
     response.cookies.delete(STATE_COOKIE);
-    response.cookies.delete(UID_COOKIE);
+    response.cookies.delete(LEGACY_UID_COOKIE);
     return response;
 }
 
@@ -21,11 +31,12 @@ function errorRedirect(request: NextRequest, message: string): NextResponse {
  * Handles Meta OAuth callback
  *
  * 1. Validates the CSRF state against the cookie set when the flow started
- * 2. Exchanges auth code for short-lived token
+ * 2. Exchanges auth code for short-lived token (POST form body)
  * 3. Exchanges short-lived for long-lived token
- * 4. Fetches user info and ad accounts
- * 5. Returns data to the client in the URL *fragment* (never sent to servers,
- *    proxies, or logs) to be stored in Firestore by the client
+ * 4. Fetches user info, ad accounts, and Pages
+ * 5. Writes the secret token to `serverSecrets/{uid}` and non-secret metadata
+ *    to `users/{uid}/integrations/meta` directly from the server, then
+ *    redirects cleanly to `/?meta_connected=true`.
  */
 export async function GET(request: NextRequest) {
     const searchParams = request.nextUrl.searchParams;
@@ -33,10 +44,13 @@ export async function GET(request: NextRequest) {
     const error = searchParams.get('error');
     const errorDescription = searchParams.get('error_description');
 
-    // Handle OAuth errors
+    // Handle OAuth errors without reflecting arbitrary external query text
     if (error) {
         logger.error('auth', 'Meta OAuth error', { error, errorDescription });
-        return errorRedirect(request, errorDescription || error);
+        const safeMessage = error === 'access_denied'
+            ? 'Meta sign-in was cancelled.'
+            : 'Meta sign-in failed. Please try connecting again.';
+        return errorRedirect(request, safeMessage);
     }
 
     // CSRF check: state from Facebook must match the cookie we set
@@ -54,13 +68,6 @@ export async function GET(request: NextRequest) {
         return errorRedirect(request, 'No authorization code received');
     }
 
-    // The uid was stashed (httpOnly) when the flow started, so the token can be
-    // stored server-side under the right user without ever touching the browser.
-    const uid = request.cookies.get(UID_COOKIE)?.value;
-    if (!uid) {
-        return errorRedirect(request, 'Sign-in session expired. Please try connecting again.');
-    }
-
     const appId = process.env.NEXT_PUBLIC_META_APP_ID;
     const appSecret = process.env.META_APP_SECRET;
     const redirectUri = process.env.META_REDIRECT_URI ||
@@ -71,20 +78,33 @@ export async function GET(request: NextRequest) {
         return errorRedirect(request, 'Server configuration error');
     }
 
+    // The uid comes from the signed state the server made when the signed-in
+    // user started the flow, never from a cookie the browser could set.
+    const uid = readOAuthState(returnedState, appSecret);
+    if (!uid) {
+        logger.error('auth', 'Meta OAuth state signature invalid or expired');
+        return errorRedirect(request, 'Sign-in session expired. Please try connecting again.');
+    }
+
     try {
-        // Step 1: Exchange code for short-lived token
-        const tokenUrl = new URL(`${GRAPH_API_BASE}/oauth/access_token`);
-        tokenUrl.searchParams.set('client_id', appId);
-        tokenUrl.searchParams.set('client_secret', appSecret);
-        tokenUrl.searchParams.set('redirect_uri', redirectUri);
-        tokenUrl.searchParams.set('code', code);
+        // Step 1: Exchange code for short-lived token (POST form body so
+        // client_secret never appears in a URL string)
+        const tokenResponse = await fetch(`${GRAPH_API_BASE}/oauth/access_token`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({
+                client_id: appId,
+                client_secret: appSecret,
+                redirect_uri: redirectUri,
+                code,
+            }),
+            signal: AbortSignal.timeout(20_000),
+        });
+        const tokenData = await tokenResponse.json().catch(() => ({}));
 
-        const tokenResponse = await fetch(tokenUrl.toString());
-        const tokenData = await tokenResponse.json();
-
-        if (tokenData.error) {
-            logger.error('auth', 'Token exchange error', { error: tokenData.error });
-            throw new Error(tokenData.error.message || 'Failed to exchange token');
+        if (!tokenResponse.ok || tokenData.error) {
+            logger.error('auth', 'Token exchange error', { status: tokenResponse.status, error: tokenData.error });
+            throw new Error(tokenData.error?.message || 'Failed to exchange token');
         }
 
         const shortLivedToken = tokenData.access_token;
@@ -117,8 +137,9 @@ export async function GET(request: NextRequest) {
         // browser, never written to a client-readable doc, never in a request body.
         await setMetaToken(uid, accessToken, expiresAt.toISOString());
 
-        // Non-secret connection metadata for the client UI — no token here.
-        const connectionData = {
+        // Write non-secret connection metadata directly from the server so the
+        // browser never trusts an unsigned URL fragment for Firestore writes.
+        await setMetaConnectionMetadata(uid, {
             tokenExpiresAt: expiresAt.toISOString(),
             userId: userInfo.id,
             userName: userInfo.name,
@@ -127,17 +148,13 @@ export async function GET(request: NextRequest) {
             pages,
             selectedPageId: pages.length > 0 ? pages[0].id : null,
             connectedAt: new Date().toISOString(),
-        };
+        });
 
-        // Send the payload in the URL fragment: fragments are never transmitted
-        // to servers, never appear in access logs, and aren't sent in Referer
-        // headers — unlike query params, which would expose the access token.
-        const encodedData = encodeURIComponent(JSON.stringify(connectionData));
         const response = NextResponse.redirect(
-            new URL(`/?meta_connected=true#meta_data=${encodedData}`, request.url)
+            new URL('/?meta_connected=true', appOrigin(request))
         );
         response.cookies.delete(STATE_COOKIE);
-        response.cookies.delete(UID_COOKIE);
+        response.cookies.delete(LEGACY_UID_COOKIE);
         return response;
 
     } catch (error) {

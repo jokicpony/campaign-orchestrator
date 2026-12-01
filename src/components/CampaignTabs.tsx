@@ -84,7 +84,7 @@ export function CampaignTabs({
         }
     }
 
-    // Hold "Saving..." for at least 500ms, then flash "Saved" for 2s
+    // Hold "Saving..." for at least 500ms, then show "Saved"
     useEffect(() => {
         if (saving) {
             savingStartTimeRef.current = Date.now();
@@ -96,18 +96,20 @@ export function CampaignTabs({
         const minDisplayTime = 500;
         const remainingTime = Math.max(0, minDisplayTime - elapsed);
 
-        let hideTimer: ReturnType<typeof setTimeout> | null = null;
         const timer = setTimeout(() => {
             setDisplaySaving(false);
             setShowSaved(true);
-            hideTimer = setTimeout(() => setShowSaved(false), 2000);
         }, remainingTime);
-
-        return () => {
-            clearTimeout(timer);
-            if (hideTimer) clearTimeout(hideTimer);
-        };
+        return () => clearTimeout(timer);
     }, [saving, displaySaving]);
+
+    // "Saved" fades after 2s. Its own effect: the one above re-runs (and cleans
+    // up) the moment it hides "Saving...", which used to cancel this timer.
+    useEffect(() => {
+        if (!showSaved) return;
+        const timer = setTimeout(() => setShowSaved(false), 2000);
+        return () => clearTimeout(timer);
+    }, [showSaved]);
 
     const startEdit = (campaign: Campaign) => {
         setEditingId(campaign.id);

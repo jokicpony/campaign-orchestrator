@@ -43,7 +43,7 @@ interface UseCampaignsReturn {
     archiveCampaign: (id: string) => Promise<void>;
     restoreCampaign: (id: string) => Promise<void>;
     renameCampaign: (id: string, newName: string) => Promise<void>;
-    updateCampaign: (updates: Partial<Campaign>, targetCampaignId?: string) => Promise<void>;
+    updateCampaign: (updates: Partial<Campaign>, targetCampaignId?: string) => Promise<boolean>;
     reorderCampaigns: (reorderedCampaigns: Campaign[]) => Promise<void>;
 
     // Refresh
@@ -369,12 +369,14 @@ export function useCampaigns(): UseCampaignsReturn {
         }
     }, [activeCampaignId, isLocked]);
 
-    const updateCampaign = useCallback(async (updates: Partial<Campaign>, targetCampaignId?: string) => {
+    // Resolves true once this campaign has nothing left to write, false when
+    // the write was refused (locked) or failed and is still queued for a retry.
+    const updateCampaign = useCallback(async (updates: Partial<Campaign>, targetCampaignId?: string): Promise<boolean> => {
         const targetId = targetCampaignId ?? activeCampaignIdRef.current;
-        if (!targetId) return;
+        if (!targetId) return false;
         if (targetId === activeCampaignIdRef.current && isLocked) {
             setError('Campaign is locked by another user');
-            return;
+            return false;
         }
 
         // Merge new updates into this campaign's pending batch
@@ -384,7 +386,7 @@ export function useCampaigns(): UseCampaignsReturn {
         // If a drain loop is already running, await it (it will pick up our batch)
         if (saveDrainPromiseRef.current) {
             await saveDrainPromiseRef.current;
-            return;
+            return !queue.has(targetId);
         }
 
         // Drain the queue one campaign's batch at a time. A batch that fails stays
@@ -422,6 +424,7 @@ export function useCampaigns(): UseCampaignsReturn {
         } finally {
             saveDrainPromiseRef.current = null;
         }
+        return !queue.has(targetId);
     }, [isLocked]);
 
     // Reorder campaigns (for drag-and-drop tabs)

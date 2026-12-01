@@ -46,16 +46,21 @@ export default function Home() {
   const saveTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const pendingCampaignIdRef = useRef<string | null>(null);
   const pendingUpdatesRef = useRef<Partial<Campaign>>({});
-  const hasPendingEditsRef = useRef(false);
+  const hasPendingEditsRef = useRef(false); // edits waiting on the debounce
+  const savesInFlightRef = useRef(0);       // saves handed to Firestore, not landed yet
+  const saveFailedRef = useRef(false);      // the last save is still queued for a retry
 
   // Sync local state when switching campaigns, or when the active campaign
-  // refreshes from Firestore with no unsaved local edits waiting in the debounce.
+  // refreshes from Firestore and every local edit has landed. While edits are
+  // waiting or a save is in flight (`hasPendingEdits`), local state is the
+  // truth: the copy coming back from an earlier save is older than the screen,
+  // and taking it dropped edits made in between (published marks, Dec 2026).
   const currentCampaign = activeCampaign ?? null;
   const [prevActiveCampaign, setPrevActiveCampaign] = useState<Campaign | null>(null);
   if (currentCampaign !== prevActiveCampaign) {
     const switchedCampaign = currentCampaign?.id !== prevActiveCampaign?.id;
-    setPrevActiveCampaign(currentCampaign);
     if (switchedCampaign || !hasPendingEdits) {
+      setPrevActiveCampaign(currentCampaign);
       setLocalCampaignState(currentCampaign);
     }
   }
@@ -64,6 +69,7 @@ export default function Home() {
   }, [localCampaignState]);
 
   // Save edits still waiting on the debounce right now and await the write.
+  // `hasPendingEdits` only clears once every save handed off here has landed.
   const flushPendingSave = useCallback(async () => {
     if (saveTimeoutRef.current) {
       clearTimeout(saveTimeoutRef.current);
@@ -74,9 +80,18 @@ export default function Home() {
     pendingCampaignIdRef.current = null;
     pendingUpdatesRef.current = {};
     hasPendingEditsRef.current = false;
-    setHasPendingEdits(false);
     if (targetId && Object.keys(pending).length > 0) {
-      await updateCampaign(pending, targetId);
+      savesInFlightRef.current += 1;
+      try {
+        saveFailedRef.current = !(await updateCampaign(pending, targetId));
+      } catch {
+        saveFailedRef.current = true;
+      } finally {
+        savesInFlightRef.current -= 1;
+      }
+    }
+    if (savesInFlightRef.current === 0 && !hasPendingEditsRef.current && !saveFailedRef.current) {
+      setHasPendingEdits(false);
     }
   }, [updateCampaign]);
 
@@ -94,19 +109,8 @@ export default function Home() {
     if (saveTimeoutRef.current) {
       clearTimeout(saveTimeoutRef.current);
     }
-    saveTimeoutRef.current = setTimeout(() => {
-      saveTimeoutRef.current = null;
-      const targetId = pendingCampaignIdRef.current;
-      const pending = pendingUpdatesRef.current;
-      pendingCampaignIdRef.current = null;
-      pendingUpdatesRef.current = {};
-      hasPendingEditsRef.current = false;
-      setHasPendingEdits(false);
-      if (targetId && Object.keys(pending).length > 0) {
-        void updateCampaign(pending, targetId);
-      }
-    }, 3000);
-  }, [updateCampaign, flushPendingSave]);
+    saveTimeoutRef.current = setTimeout(() => void flushPendingSave(), 3000);
+  }, [flushPendingSave]);
 
   // Resolve permanent thumbnail URLs for row assets loaded from Firestore.
   // Patches only the resolved URLs onto the latest rows for that exact campaignId.
@@ -132,8 +136,11 @@ export default function Home() {
     const next = { ...current, rows: patchedRows };
     localCampaignRef.current = next;
     setLocalCampaignState(next);
-    void updateCampaign({ rows: patchedRows }, campaignId);
-  }, [activeCampaignId, isLocked, updateCampaign]);
+    // Through the same tracked save as every other edit, so it merges with
+    // (never races) rows still waiting on the debounce.
+    debouncedSave(campaignId, { rows: patchedRows });
+    void flushPendingSave();
+  }, [activeCampaignId, isLocked, debouncedSave, flushPendingSave]);
 
   useThumbnailResolver(localCampaignState, handleThumbnailsResolved);
 

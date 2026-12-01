@@ -68,6 +68,10 @@ export const MAX_TOP_COPY = 12;
 export const SETTINGS_TEXT_MAX = 8000;
 export const KILL_LIST_MAX = 100;
 export const KILL_TERM_MAX = 200;
+export const COPY_PRESETS_MAX = 20;
+export const COPY_PRESET_LABEL_MAX = 40;
+export const COPY_PRESET_TEXT_MAX = 400;
+export const CREATIVE_NOTE_MAX = 500;
 
 /** A page read from the web, fenced so the model can tell it from our instructions. */
 function pageBlock(title: string, url: string, text: string): string {
@@ -94,6 +98,7 @@ const RULES = `You are the copywriter for this team's Meta (Facebook and Instagr
 HOW TO WRITE
 - Mobile-first, specific, benefit-led. Concrete details beat adjectives.
 - Write like a sharp human copywriter, not like AI: skip the stock phrases ads lean on and say the specific thing instead.
+- Never use em dashes or en dashes. Use periods, commas, colons, or line breaks instead.
 - Open with the hook: no warm-up first line, and the most specific detail as early as you can.
 - Headlines: under 40 characters.
 - The ad has its own button, so don't end primary text with a generic "Shop now".
@@ -171,6 +176,24 @@ export function fillCounts(row: Pick<AdRow, 'adType' | 'assets' | 'slots'>): { h
     };
 }
 
+export type CopyOutputMode = 'both' | 'primary_text' | 'headline' | 'story';
+
+/** Empty-slot fill counts filtered to a specific output mode. */
+export function fillCountsForMode(
+    row: Pick<AdRow, 'adType' | 'assets' | 'slots'>,
+    mode: Exclude<CopyOutputMode, 'story'>,
+): { headlines: number; primaryTexts: number } {
+    const counts = fillCounts(row);
+    if (mode === 'primary_text') return { headlines: 0, primaryTexts: counts.primaryTexts };
+    if (mode === 'headline') return { headlines: counts.headlines, primaryTexts: 0 };
+    return counts;
+}
+
+/** Combine an optional angle preset directive and an optional user tweak into one direction string. */
+export function combineDirection(presetText: string, tweak: string): string {
+    return [presetText.trim(), tweak.trim()].filter(Boolean).join(' ');
+}
+
 /** "3 headlines and 1 primary text"; a zero count is left out. */
 export function countPhrase({ headlines, primaryTexts }: { headlines: number; primaryTexts: number }): string {
     const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
@@ -219,6 +242,7 @@ export function buildRowMessage(row: CopyRowContext, instruction: string, pageIn
     }
     if (row.callToAction) lines.push(`Call to action button: ${row.callToAction}`);
     if (row.destinationUrl) lines.push(`Destination: ${row.destinationUrl}`);
+    if (row.creativeNote?.trim()) lines.push(`What's in this creative: ${row.creativeNote.trim()}`);
 
     if (row.winners.length > 0) {
         lines.push('', 'WINNING COPY IN THIS AD (from past top performers):');
@@ -339,6 +363,33 @@ function normalizeQuotes(s: string): string {
     return s.replace(/[\u2018\u2019]/g, "'").replace(/[\u201C\u201D]/g, '"');
 }
 
+/**
+ * Strip em dashes (—), en dashes (–), and spaced double hyphens ( -- ) so
+ * AI copy never lands with dash tells. Numeric ranges like "28–45" keep a
+ * standard hyphen ("28-45"); leading dashes on a line become bullet hyphens;
+ * mid-sentence dashes become commas without doubling existing punctuation.
+ */
+export function sanitizeCopyPunctuation(s: string): string {
+    return s
+        .split('\n')
+        .map(line => line
+            // Leading em/en dash bullet or attribution -> plain hyphen
+            .replace(/^(\s*)[\u2014\u2013]\s*/, '$1- ')
+            // Numeric ranges with en dash ("28–45", "$10–$20") -> hyphen
+            .replace(/(\d)\s*\u2013\s*(\$?\d)/g, '$1-$2')
+            // Mid-sentence em dash / en dash / spaced "--" -> comma (unless preceded by sentence punctuation)
+            .replace(/([.!?:,;])\s*(?:[\u2014\u2013]|--)\s*/g, '$1 ')
+            .replace(/\s*(?:[\u2014\u2013]| -- )\s*/g, ', ')
+            // Clean up any trailing comma left by a dash at end of line
+            .replace(/,\s*$/, '')
+            // Collapse accidental double spaces inside a line
+            .replace(/[ \t]{2,}/g, ' ')
+            .trimEnd()
+        )
+        .join('\n')
+        .trim();
+}
+
 function parseTaggedLines(block: string): ParsedCopy[] {
     const found: ParsedCopy[] = [];
     for (const line of block.split('\n')) {
@@ -380,8 +431,13 @@ export function parseGeneratedOutputWithStats(
     }
 
     const cleaned = items
-        // Drop a cut-off trailing tag; keep one blank line between paragraphs, no more.
-        .map(item => ({ ...item, text: item.text.replace(/\s*\[(?:[HhPp]?\]?)?\s*$/, '').replace(/\n{3,}/g, '\n\n').trim() }))
+        // Drop a cut-off trailing tag; strip em/en dashes; keep one blank line between paragraphs, no more.
+        .map(item => ({
+            ...item,
+            text: sanitizeCopyPunctuation(
+                item.text.replace(/\s*\[(?:[HhPp]?\]?)?\s*$/, '').replace(/\n{3,}/g, '\n\n').trim()
+            ),
+        }))
         .filter(item => {
             if (!item.text) return false;
             if (item.type === 'headline' && item.text.length < 5) return false;

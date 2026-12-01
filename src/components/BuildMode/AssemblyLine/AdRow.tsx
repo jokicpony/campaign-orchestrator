@@ -629,13 +629,26 @@ export function AdRow({
 
             {/* Focus: the full ad name the naming template builds, so nobody has to hover for it */}
             {focus && (
-                <p className="-mt-3 mb-4 pl-11 flex items-baseline gap-2 min-w-0 text-xs text-foreground-subtle">
+                <p className="-mt-3 mb-3 pl-11 flex items-baseline gap-2 min-w-0 text-xs text-foreground-subtle">
                     <span className="shrink-0">Ad name</span>
                     {row.generatedAdName
                         ? <span className="font-mono text-foreground-muted truncate">{row.generatedAdName}</span>
                         : <span className="italic truncate">Builds itself once the ad has an angle name and a type</span>}
                 </p>
             )}
+
+            {/* Optional 1-line creative note for the Copywriter */}
+            <div className="mb-3 flex items-center gap-2">
+                <Sparkles className="w-3.5 h-3.5 text-purple-400/70 shrink-0" />
+                <input
+                    type="text"
+                    value={row.creativeNote || ''}
+                    onChange={(e) => onUpdate({ creativeNote: e.target.value.slice(0, 500) })}
+                    placeholder="Creative note for AI copywriter (e.g. UGC creator unboxes product outdoors, close-up at 0:04)…"
+                    aria-label="Creative note for AI copywriter"
+                    className="flex-1 min-w-0 h-7 px-2.5 rounded-md bg-background/70 border border-border/60 text-xs text-foreground placeholder:text-foreground-subtle/70 focus:outline-none focus:border-purple-400/60"
+                />
+            </div>
 
             {/* Comment Thread Panel (Expandable) - now below header */}
             <AnimatePresence>

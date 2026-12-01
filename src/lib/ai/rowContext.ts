@@ -64,6 +64,7 @@ export function rowContextFor(row: AdRow, index: number, pages: CopyContextPage[
         cardCount: row.adType === 'carousel' ? Math.min(row.assets.length, 10) : undefined,
         callToAction: row.callToAction,
         destinationUrl: url,
+        creativeNote: row.creativeNote?.trim().slice(0, 500) || undefined,
         winners,
         existing,
         destinationPage: page ? { title: page.title, text: page.text } : undefined,

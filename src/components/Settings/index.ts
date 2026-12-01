@@ -1,5 +1,5 @@
 // Settings components
-export { SettingsModal } from './SettingsModal';
+export { SettingsModal, type SettingsTabId } from './SettingsModal';
 export { BrandVoiceSettings } from './BrandVoiceSettings';
 export { NamingSettings } from './NamingSettings';
 export { AdTypesSettings } from './AdTypesSettings';

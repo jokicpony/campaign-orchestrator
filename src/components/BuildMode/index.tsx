@@ -4,8 +4,7 @@ import React, { useState, useCallback, useMemo, useRef, useLayoutEffect } from '
 import { Campaign, AdRow, AdType, CopyItem, AdRowSlots, SlotItem, Asset, GlobalPromptSettings, CampaignBrief, normalizeHeadlineSlots, mergeAdTypes } from '@/types';
 import { DndProvider } from '@/lib/dnd';
 import { CopywriterPanel, type CopywriterHandle } from './Copywriter';
-import { CampaignContextButton, CampaignContextPanel } from './CampaignContext';
-import { Palette, type CopyView, type PaletteTab } from './Palette';
+import { Palette, type PaletteTab } from './Palette';
 import type { CopyTarget, UseCopyResult } from './CopyTarget';
 import { AssemblyLine, type AssemblyView } from './AssemblyLine';
 import { AssetLibrary } from './AssetLibrary';
@@ -32,6 +31,8 @@ interface BuildModeProps {
     globalSettings: GlobalPromptSettings;
     /** Other campaigns, for "Copy context from campaign" */
     otherCampaigns: { id: string; name: string; brief?: CampaignBrief }[];
+    /** Open Settings modal directly on the Copywriter tab. */
+    onOpenCopywriterSettings?: () => void;
 }
 
 type TabId = 'assets' | 'assembly' | 'namer';
@@ -70,14 +71,9 @@ function BuildModeContent({
     onUpdateCampaign,
     globalSettings,
     otherCampaigns,
+    onOpenCopywriterSettings,
 }: BuildModeProps) {
     const [activeTab, setActiveTab] = useState<TabId>('assembly');
-    const [isContextOpen, setIsContextOpen] = useState(false);
-    // The copywriter's "Context" links open it on the Assembly Line.
-    const openContext = useCallback(() => {
-        setActiveTab('assembly');
-        setIsContextOpen(true);
-    }, []);
     const [assemblyView, setAssemblyViewState] = useState<AssemblyView>(readAssemblyView);
     // All ads starts with the copy panel folded (Focus docks it beside the ad instead)
     const [isPaletteCollapsed, setIsPaletteCollapsed] = useState(() => readAssemblyView() === 'all');
@@ -86,8 +82,7 @@ function BuildModeContent({
         if (view === 'all') setIsPaletteCollapsed(true);
         try { window.localStorage.setItem(ASSEMBLY_VIEW_KEY, view); } catch { /* private mode */ }
     }, []);
-    const [paletteTab, setPaletteTab] = useState<PaletteTab>('copy');
-    const [copyView, setCopyView] = useState<CopyView>('top');
+    const [paletteTab, setPaletteTab] = useState<PaletteTab>('write');
     // The selected ad: Use fills it and the copywriter writes for it. It follows the row you work in.
     const [copyTargetId, setCopyTargetId] = useState<string | null>(campaign.rows[0]?.id ?? null);
     const [isPaletteWide, setIsPaletteWide] = useState(readWidePalette);
@@ -533,8 +528,7 @@ function BuildModeContent({
     // The copywriter lives in the Palette: a row's sparkle opens it on the Copywriter tab.
     const showCopywriter = useCallback(() => {
         setIsPaletteCollapsed(false);
-        setPaletteTab('copy');
-        setCopyView('write');
+        setPaletteTab('write');
     }, []);
 
     // A row's sparkle (All ads) opens that ad in Focus with the copywriter
@@ -598,6 +592,27 @@ function BuildModeContent({
         onUpdateCampaign(updates, 'Use copy');
         return { ok: true, message: `Added to ${rowLabel(row, index)} · ${column} ${place.slotIndex + 1}` };
     }, [onUpdateCampaign]);
+
+    // Add a copy item into the next empty slot on every ad in the campaign.
+    const handleUseCopyAll = useCallback((item: CopyItem): UseCopyResult => {
+        const current = campaignRef.current;
+        if (current.rows.length === 0) return { ok: false, message: 'Add an ad first' };
+        let added = 0;
+        let skipped = 0;
+        for (const row of current.rows) {
+            if (handleUseCopy(row.id, item).ok) added++;
+            else skipped++;
+        }
+        if (added === 0) {
+            return { ok: false, message: 'Already in every ad or all slots are full.' };
+        }
+        return {
+            ok: true,
+            message: skipped > 0
+                ? `Added to ${added} ad${added === 1 ? '' : 's'} (${skipped} already had it or full)`
+                : `Added to all ${added} ad${added === 1 ? '' : 's'}`,
+        };
+    }, [handleUseCopy]);
 
     // Fill this ad: each piece goes into the row's next empty slot of its type, in
     // order, until it has what was asked for (copy already in the ad is skipped).
@@ -696,22 +711,6 @@ function BuildModeContent({
                             onSelectRow={setCopyTargetId}
                             view={assemblyView}
                             onViewChange={setAssemblyView}
-                            contextButton={
-                                <CampaignContextButton
-                                    brief={safeBrief}
-                                    open={isContextOpen}
-                                    onToggle={() => setIsContextOpen(o => !o)}
-                                />
-                            }
-                            contextPanel={
-                                <CampaignContextPanel
-                                    brief={safeBrief}
-                                    onBriefChange={updateBrief}
-                                    otherCampaigns={otherCampaigns}
-                                    open={isContextOpen}
-                                    onClose={() => setIsContextOpen(false)}
-                                />
-                            }
                         />
                     </div>
 
@@ -756,10 +755,9 @@ function BuildModeContent({
                     targetRowId={effectiveTargetId}
                     onTargetRow={handleTargetRow}
                     target={copyTarget}
+                    onUseAll={handleUseCopyAll}
                     tab={paletteTab}
                     onTabChange={setPaletteTab}
-                    copyView={copyView}
-                    onCopyViewChange={setCopyView}
                     isWide={isPaletteWide}
                     onToggleWide={toggleWidePalette}
                     copywriter={
@@ -770,11 +768,12 @@ function BuildModeContent({
                             targetRowId={effectiveTargetId}
                             brief={safeBrief}
                             onBriefChange={updateBrief}
+                            otherCampaigns={otherCampaigns}
                             globalSettings={globalSettings}
                             target={copyTarget}
-                            onOpenContext={openContext}
+                            onTargetRow={handleTargetRow}
+                            onOpenSettings={onOpenCopywriterSettings}
                             topCopy={topCopy}
-                            visible={!paletteCollapsed && paletteTab === 'copy' && copyView === 'write'}
                             onFill={handleFill}
                             adTypes={adTypes}
                             onSetAdType={handleSetAdType}

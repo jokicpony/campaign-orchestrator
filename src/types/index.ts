@@ -215,6 +215,7 @@ export interface AdComment {
 export interface AdRow {
     id: string;
     angleName?: string;  // Name/label for this ad angle (e.g., "Holiday Sale", "Social Proof")
+    creativeNote?: string; // Optional 1-line visual note for the copywriter (what's shown in the image/video)
     assets: Asset[];  // In order; the first asset leads
     slots: AdRowSlots;
     adType?: AdType;  // multi_media, carousel, single_image or single_video
@@ -275,6 +276,7 @@ export interface GlobalPromptSettings {
     targetPersonas: string;              // Who we sell to — plain words
     killList: string[];                  // Words/phrases the copywriter must never use (enforced on output)
     copyModel?: CopyModelKey;            // Which Gemini model writes copy (src/lib/ai/gemini.ts)
+    copyPresets?: import('./copywriter').CopyAnglePreset[]; // Custom team angle presets shown in the Copy Workbench
     // Ad naming convention system
     namingTemplates?: NamingConventionTemplate[];  // Available ad naming templates
     defaultNamingTemplateId?: string;              // Template auto-applied to new rows

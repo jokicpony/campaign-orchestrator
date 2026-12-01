@@ -1,10 +1,12 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, AlertTriangle, Sparkles, X } from 'lucide-react';
+import { CheckCircle2, AlertTriangle, Sparkles, X, Plus } from 'lucide-react';
 import { GlobalPromptSettings } from '@/types';
+import type { CopyAnglePreset } from '@/types/copywriter';
 import { getCopywriterStatus, type CopywriterStatus } from '@/lib/ai/copywriter';
 import { COPY_MODELS, COPY_MODEL_KEYS, copyModelKey, type CopyModelKey } from '@/lib/ai/gemini';
+import { COPY_PRESETS_MAX, COPY_PRESET_LABEL_MAX, COPY_PRESET_TEXT_MAX } from '@/lib/ai/prompts';
 
 interface BrandVoiceSettingsProps {
     settings: GlobalPromptSettings;
@@ -70,6 +72,9 @@ function ModelChoice({ value, onChange }: { value: CopyModelKey; onChange: (key:
 
 export function BrandVoiceSettings({ settings, onChange }: BrandVoiceSettingsProps) {
     const [killInput, setKillInput] = useState('');
+    const [presetLabel, setPresetLabel] = useState('');
+    const [presetText, setPresetText] = useState('');
+    const presets = settings.copyPresets ?? [];
 
     const addKillWord = () => {
         const word = killInput.trim();
@@ -77,6 +82,20 @@ export function BrandVoiceSettings({ settings, onChange }: BrandVoiceSettingsPro
         if (!word || settings.killList.length >= LIMITS.killList) return;
         if (settings.killList.some(w => w.toLowerCase() === word.toLowerCase())) return;
         onChange({ killList: [...settings.killList, word] });
+    };
+
+    const addPreset = () => {
+        const label = presetLabel.trim().slice(0, COPY_PRESET_LABEL_MAX);
+        const text = presetText.trim().slice(0, COPY_PRESET_TEXT_MAX);
+        if (!label || !text || presets.length >= COPY_PRESETS_MAX) return;
+        const next: CopyAnglePreset = {
+            id: `preset-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            label,
+            text,
+        };
+        onChange({ copyPresets: [...presets, next] });
+        setPresetLabel('');
+        setPresetText('');
     };
 
     const field = (key: 'brandVoice' | 'targetPersonas', label: string, help: string, placeholder: string) => (
@@ -162,6 +181,65 @@ export function BrandVoiceSettings({ settings, onChange }: BrandVoiceSettingsPro
                 <p className="text-xs text-foreground-subtle">
                     Results containing these words are dropped.
                 </p>
+            </div>
+
+            <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                    <label htmlFor="preset-label" className="text-sm font-medium text-foreground">Custom angle presets</label>
+                    <span className="text-xs text-foreground-muted">{presets.length} / {COPY_PRESETS_MAX}</span>
+                </div>
+                <p className="text-xs text-foreground-subtle">
+                    Reusable angle chips shown alongside the built-in presets in the Copywriter workbench.
+                </p>
+                <div className="space-y-2">
+                    <input
+                        id="preset-label"
+                        type="text"
+                        value={presetLabel}
+                        onChange={(e) => setPresetLabel(e.target.value.slice(0, COPY_PRESET_LABEL_MAX))}
+                        placeholder="Chip name (e.g. Us vs Them, BFCM Urgency)…"
+                        disabled={presets.length >= COPY_PRESETS_MAX}
+                        className="w-full px-4 py-2 bg-background-tertiary border border-border rounded-lg text-sm text-foreground placeholder:text-foreground-subtle focus:outline-none focus:border-accent-primary"
+                    />
+                    <div className="flex gap-2">
+                        <input
+                            id="preset-text"
+                            type="text"
+                            value={presetText}
+                            onChange={(e) => setPresetText(e.target.value.slice(0, COPY_PRESET_TEXT_MAX))}
+                            onKeyDown={(e) => { if (e.key === 'Enter') addPreset(); }}
+                            placeholder="Direction the copywriter reads when this chip is active…"
+                            disabled={presets.length >= COPY_PRESETS_MAX}
+                            className="flex-1 px-4 py-2 bg-background-tertiary border border-border rounded-lg text-sm text-foreground placeholder:text-foreground-subtle focus:outline-none focus:border-accent-primary"
+                        />
+                        <button
+                            onClick={addPreset}
+                            disabled={!presetLabel.trim() || !presetText.trim() || presets.length >= COPY_PRESETS_MAX}
+                            className="inline-flex items-center gap-1 px-4 py-2 bg-accent-primary text-white rounded-lg text-sm font-medium hover:bg-accent-primary/90 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                        >
+                            <Plus className="w-4 h-4" /> Add
+                        </button>
+                    </div>
+                </div>
+                {presets.length > 0 && (
+                    <div className="space-y-1.5 mt-3">
+                        {presets.map(preset => (
+                            <div key={preset.id} className="flex items-start justify-between gap-2 p-2.5 rounded-lg bg-background-tertiary border border-border">
+                                <div className="min-w-0">
+                                    <p className="text-xs font-semibold text-foreground">{preset.label}</p>
+                                    <p className="text-xs text-foreground-muted mt-0.5">{preset.text}</p>
+                                </div>
+                                <button
+                                    onClick={() => onChange({ copyPresets: presets.filter(p => p.id !== preset.id) })}
+                                    className="p-1 rounded hover:bg-accent-error/20 text-foreground-subtle hover:text-accent-error transition-colors shrink-0"
+                                    aria-label={`Remove ${preset.label}`}
+                                >
+                                    <X className="w-3.5 h-3.5" />
+                                </button>
+                            </div>
+                        ))}
+                    </div>
+                )}
             </div>
         </div>
     );

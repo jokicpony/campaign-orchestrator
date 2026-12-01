@@ -2,11 +2,11 @@
 
 import React, { useState, useMemo } from 'react';
 import { motion } from 'framer-motion';
-import { TrendingUp, Search, X, ChevronDown, ChevronUp, Sparkles } from 'lucide-react';
+import { TrendingUp, Search, X, ChevronDown, ChevronUp, Sparkles, Layers } from 'lucide-react';
 import { CopyItem } from '@/types';
 import { Draggable } from '@/lib/dnd';
 import { TypeFilterToggle, TypeFilter } from './TypeFilterToggle';
-import { UseButton, UseNote, useUseNote, type CopyTarget } from '../CopyTarget';
+import { UseButton, UseNote, useUseNote, type CopyTarget, type UseCopyResult } from '../CopyTarget';
 import { COPY_TYPE } from '@/components/copyType';
 
 interface HistoricalWinsProps {
@@ -14,6 +14,9 @@ interface HistoricalWinsProps {
     onRiff?: (item: CopyItem) => void;
     /** The selected ad: Use adds a card to it. */
     target?: CopyTarget;
+    /** Add a top performer to the next free slot on every ad in the campaign. */
+    onUseAll?: (item: CopyItem) => UseCopyResult;
+    rowCount?: number;
     /** Buttons beside the search box (Import, Clear). */
     actions?: React.ReactNode;
     /** Shown under the search row: the import options and the last import's result. */
@@ -22,7 +25,7 @@ interface HistoricalWinsProps {
     emptyHint?: string;
 }
 
-export function HistoricalWins({ items, onRiff, target, actions, below, emptyHint }: HistoricalWinsProps) {
+export function HistoricalWins({ items, onRiff, target, onUseAll, rowCount = 0, actions, below, emptyHint }: HistoricalWinsProps) {
     const [useNote, showUseNote] = useUseNote();
     const [searchQuery, setSearchQuery] = useState('');
     const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
@@ -179,16 +182,29 @@ export function HistoricalWins({ items, onRiff, target, actions, below, emptyHin
                                     ) : <span />}
 
                                     <div className="flex items-center gap-1 shrink-0">
-                                        {/* Riff on this: the copywriter writes variations for the selected ad */}
+                                        {/* Riff on this: pin in the copywriter and write variations for the selected ad */}
                                         {onRiff && (
                                             <button
                                                 onMouseDown={(e) => e.stopPropagation()}
                                                 onClick={(e) => { e.stopPropagation(); onRiff(item); }}
-                                                className="p-1.5 rounded-md opacity-0 group-hover:opacity-100 focus:opacity-100 bg-purple-500/20 hover:bg-purple-500/40 transition-all"
+                                                className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md bg-purple-500/15 hover:bg-purple-500/30 text-[10px] font-medium text-purple-300 transition-colors"
                                                 title="Riff on this: write variations for the selected ad"
                                                 aria-label="Riff on this"
                                             >
-                                                <Sparkles className="w-3 h-3 text-purple-300" />
+                                                <Sparkles className="w-3 h-3" />
+                                                <span>Riff</span>
+                                            </button>
+                                        )}
+
+                                        {onUseAll && rowCount > 1 && (
+                                            <button
+                                                onMouseDown={(e) => e.stopPropagation()}
+                                                onClick={(e) => { e.stopPropagation(); showUseNote(item.id, onUseAll(item)); }}
+                                                className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md border border-border bg-background hover:border-border-hover text-[10px] font-medium text-foreground-muted hover:text-foreground transition-colors"
+                                                title={`Add to every ad with a free slot (${rowCount} ads)`}
+                                            >
+                                                <Layers className="w-3 h-3" />
+                                                <span>All ads</span>
                                             </button>
                                         )}
 

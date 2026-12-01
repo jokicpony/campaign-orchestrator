@@ -189,27 +189,37 @@ Build Mode has three tabs and a Palette panel (which holds the copywriter):
   **All ads** is the full list with the Palette starting folded.
 - **Offline Ad Namer** — a standalone name builder for ads made outside this
   tool (copy to clipboard only).
-- **Palette** — everything about copy, built around one **selected ad**. Two
-  tabs: **Copy** switches between **Top performers** (last 90 days of the ad
-  account's copy via insights `body_asset` / `title_asset` breakdowns,
-  filterable by product name via Meta insights `filtering`; `topCopy.ts` merges
-  identical copy and keeps the top spenders covering 80% of spend per type, up
-  to 15, with spend-weighted ROAS), the **Copywriter**, and **Write your own**.
-  **Active** lists the copy this campaign uses (`ActivePalette.tsx`,
-  `activePalette.ts`) split into In use and Unused, with type/source/This ad
-  filters, sorts (Most used, Newest, Top performance), and search from 15 cards.
-  Every card has **Use** (fills the selected ad's next empty slot and joins
-  Active) and **Riff on this**. Headlines are blue and primary text orange
-  everywhere (`src/components/copyType.ts`).
-- **Copywriter** (`src/components/BuildMode/Copywriter/`) — one conversation
-  per campaign, writing for the selected ad. Supports plain-English asks,
-  **Fill this ad** (fills empty slots with varied angles/formats/lengths),
-  **Long-form story** (one 800–2,000 char story-driven primary text), follow-up
-  chips (Wilder, Safer, Shorter, More like top performers), and **Start over**
-  (with Undo).
+- **Palette** — everything about copy, built around one **selected ad**. Three
+  single-level tabs: **Copywriter** (default), **Top performers** (last 90
+  days of the ad account's copy via insights `body_asset` / `title_asset`
+  breakdowns, filterable by product name via Meta insights `filtering`;
+  `topCopy.ts` merges identical copy and keeps the top spenders covering 80%
+  of spend per type, up to 15, with spend-weighted ROAS; each card offers
+  **Use**, **All ads**, and **Riff**), and **Library** (`ActivePalette.tsx`,
+  `activePalette.ts`), which pairs an inline **Write your own** quick composer
+  (add to this ad or all ads) with the campaign's Active copy list split into
+  In use and Unused, with type/source/This ad filters, sorts (Most used,
+  Newest, Top performance), and search from 15 cards. Headlines are blue and
+  primary text orange everywhere (`src/components/copyType.ts`).
+- **Copywriter** (`src/components/BuildMode/Copywriter/`) — a structured copy
+  workbench kept in memory per campaign for the session. A live **Context
+  Ribbon** at the top surfaces Settings (`Voice`, `Personas`, `Kill (N)` —
+  clicking opens **Settings → Copywriter**) alongside **Campaign Context**
+  (`Links`, `Notes`, and imported `winners`). The composer pairs output mode
+  pills (**Fill empty**, **Primary text**, **Headlines**, **Story**), an
+  **Auto-place** toggle, clickable combinable **Angle Preset chips** (built-in
+  `FILL_ANGLES` plus custom team presets saved in **Settings → Copywriter**),
+  and a single prompt/tweak textarea. Supports **Fill** for the selected ad,
+  **Fill all empty (N)** sequential batch filling across every typed ad with
+  open slots (with live progress and Stop), an optional 1-line **Creative
+  note** per ad row, silent em-dash/en-dash removal (`RULES` +
+  `sanitizeCopyPunctuation`), follow-up nudges (`Wilder`, `Safer`, `Shorter`,
+  `More like top performers`), and collapsible **Earlier runs (N)** history.
 
-  **Campaign Context** (`src/components/BuildMode/CampaignContext.tsx`) holds
-  up to 5 links and free-text notes per campaign (copyable across campaigns).
+  **Campaign Context** (`src/components/BuildMode/CampaignContext.tsx`) lives
+  inside the Copywriter's collapsible drawer (staying mounted while closed so
+  in-flight reads survive) and holds up to 5 links and free-text notes per
+  campaign (copyable across campaigns).
   The server reads each link once (`POST /api/ai/copy` `pages`) and stores the
   result in `brief.contextPages`. Row landing pages are read on first write and
   refreshed after 7 days (or 10 minutes after a failure). Pages of 1,500+

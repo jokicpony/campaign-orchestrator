@@ -1,12 +1,12 @@
 'use client';
 
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { X, Pencil, Sparkles, ChevronRight, Search, Target } from 'lucide-react';
+import { X, Pencil, Sparkles, ChevronRight, Search, Target, PenLine, Layers } from 'lucide-react';
 import type { AdRow, CopyItem } from '@/types';
 import { Draggable } from '@/lib/dnd';
 import { CopyEditorModal } from './CopyEditorModal';
 import { TypeFilterToggle } from './TypeFilterToggle';
-import { UseButton, UseNote, useUseNote, type CopyTarget } from '../CopyTarget';
+import { UseButton, UseNote, useUseNote, type CopyTarget, type UseCopyResult } from '../CopyTarget';
 import { COPY_TYPE } from '@/components/copyType';
 import { rowLabel } from '@/lib/ai/rowContext';
 import {
@@ -31,6 +31,8 @@ interface ActivePaletteProps {
     onTargetRow: (rowId: string) => void;
     /** The selected ad: Use adds a card to it. */
     target?: CopyTarget;
+    /** Apply a copy item to every ad with a free slot. */
+    onUseAll?: (item: CopyItem) => UseCopyResult;
 }
 
 const SOURCES: { id: SourceFilter; label: string }[] = [
@@ -58,11 +60,41 @@ const USED_IN_MAX = 4;
 
 export function ActivePalette({
     items, onRemove, onRemoveMany, onEdit, onRiff, usage, view, onViewChange,
-    rows, targetRowId, onTargetRow, target,
+    rows, targetRowId, onTargetRow, target, onUseAll,
 }: ActivePaletteProps) {
     const [useNote, showUseNote] = useUseNote();
     const [editingItem, setEditingItem] = useState<CopyItem | null>(null);
+    const [ownType, setOwnType] = useState<'primary_text' | 'headline'>('primary_text');
+    const [ownText, setOwnText] = useState('');
+    const [ownNote, setOwnNote] = useState<UseCopyResult | null>(null);
+    const ownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    useEffect(() => () => { if (ownTimerRef.current) clearTimeout(ownTimerRef.current); }, []);
     const set = (patch: Partial<ActiveView>) => onViewChange({ ...view, ...patch });
+
+    const flashOwnNote = (res: UseCopyResult) => {
+        setOwnNote(res);
+        if (ownTimerRef.current) clearTimeout(ownTimerRef.current);
+        ownTimerRef.current = setTimeout(() => setOwnNote(null), 3000);
+    };
+
+    const submitOwnCopy = (allAds: boolean) => {
+        const text = ownText.trim();
+        if (!text) return;
+        const item: CopyItem = {
+            id: `manual-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            text,
+            type: ownType,
+            source: 'manual',
+            createdAt: new Date(),
+        };
+        const res = allAds && onUseAll
+            ? onUseAll(item)
+            : target
+                ? target.use(item)
+                : { ok: false, message: 'Add an ad first' };
+        flashOwnNote(res);
+        if (res.ok) setOwnText('');
+    };
 
     const headlineCount = useMemo(() => items.filter(i => i.type === 'headline').length, [items]);
     const primaryTextCount = items.length - headlineCount;
@@ -84,10 +116,85 @@ export function ActivePalette({
         setEditingItem(null);
     };
 
+    const quickWriteBox = (
+        <div className="p-3 border-b border-border bg-background-secondary/60 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
+                    <PenLine className="w-3.5 h-3.5 text-foreground-muted" />
+                    Write your own
+                </span>
+                <div className="inline-flex p-0.5 rounded-md bg-background border border-border text-[10px]">
+                    <button
+                        type="button"
+                        onClick={() => setOwnType('primary_text')}
+                        className={`px-2 py-0.5 rounded font-medium transition-colors ${ownType === 'primary_text'
+                            ? 'bg-background-tertiary text-foreground'
+                            : 'text-foreground-muted hover:text-foreground'}`}
+                    >
+                        Primary text
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => setOwnType('headline')}
+                        className={`px-2 py-0.5 rounded font-medium transition-colors ${ownType === 'headline'
+                            ? 'bg-background-tertiary text-foreground'
+                            : 'text-foreground-muted hover:text-foreground'}`}
+                    >
+                        Headline
+                    </button>
+                </div>
+            </div>
+            <textarea
+                value={ownText}
+                onChange={e => setOwnText(e.target.value)}
+                onKeyDown={e => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        submitOwnCopy(false);
+                    }
+                }}
+                rows={2}
+                placeholder={ownType === 'headline'
+                    ? 'Write a headline… (Enter to add to this ad)'
+                    : 'Write primary text… (Enter to add to this ad)'}
+                aria-label="Write your own copy"
+                className="w-full px-2.5 py-2 rounded-lg bg-background-tertiary border border-border text-xs text-foreground placeholder:text-foreground-subtle focus:outline-none focus:border-purple-400 resize-y"
+            />
+            <div className="flex items-center gap-1.5">
+                <button
+                    type="button"
+                    onClick={() => submitOwnCopy(false)}
+                    disabled={!ownText.trim() || !target?.label}
+                    className="h-7 px-2.5 rounded-md bg-accent-primary hover:bg-accent-primary/90 disabled:opacity-40 text-white text-[11px] font-medium transition-colors"
+                >
+                    Add to {target?.label ? target.label.split(' · ')[0] : 'ad'}
+                </button>
+                {onUseAll && rows.length > 1 && (
+                    <button
+                        type="button"
+                        onClick={() => submitOwnCopy(true)}
+                        disabled={!ownText.trim()}
+                        className="h-7 px-2.5 rounded-md border border-border bg-background hover:border-border-hover disabled:opacity-40 text-[11px] font-medium text-foreground-muted hover:text-foreground inline-flex items-center gap-1 transition-colors"
+                    >
+                        <Layers className="w-3 h-3" /> All {rows.length} ads
+                    </button>
+                )}
+            </div>
+            {ownNote && (
+                <p role="status" className={`text-[11px] ${ownNote.ok ? 'text-accent-success' : 'text-amber-400'}`}>
+                    {ownNote.message}
+                </p>
+            )}
+        </div>
+    );
+
     if (items.length === 0) {
         return (
-            <div className="px-4 py-8 text-center text-foreground-subtle text-sm">
-                Copy you use in this campaign shows up here
+            <div>
+                {quickWriteBox}
+                <div className="px-4 py-8 text-center text-foreground-subtle text-sm">
+                    Copy you use in this campaign shows up here
+                </div>
             </div>
         );
     }
@@ -178,6 +285,7 @@ export function ActivePalette({
 
     return (
         <div>
+            {quickWriteBox}
             {/* Controls */}
             <div className="px-3 py-2 border-b border-border/50 space-y-2">
                 <div className="flex items-center justify-between gap-2">

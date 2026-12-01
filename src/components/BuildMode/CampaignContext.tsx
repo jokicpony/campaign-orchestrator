@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ChevronUp, Link2, RefreshCw, X } from 'lucide-react';
+import { ChevronUp, RefreshCw, X } from 'lucide-react';
 import type { CampaignBrief } from '@/types';
 import type { CopyContextPage } from '@/types/copywriter';
 import { fetchContextPages } from '@/lib/ai/copywriter';
@@ -38,42 +38,11 @@ function pageIn(brief: CampaignBrief, url: string): CopyContextPage | undefined 
     return (brief.contextPages ?? []).find(p => normalizePageUrl(p.url) === normalizePageUrl(url));
 }
 
-/** The Assembly Line header button: what the campaign's context holds, at a glance. */
-export function CampaignContextButton({ brief, open, onToggle }: {
-    brief: CampaignBrief;
-    open: boolean;
-    onToggle: () => void;
-}) {
-    const links = brief.contextLinks ?? [];
-    const ready = links.filter(l => pageIn(brief, l)?.text).length;
-    const label = 'Campaign Context';
-    return (
-        <button
-            onClick={onToggle}
-            aria-expanded={open}
-            title="Links and notes the copywriter reads for every ad in this campaign"
-            className={`h-9 flex items-center gap-2 px-3 rounded-lg border text-sm font-medium transition-colors ${open
-                ? 'border-purple-300 text-white bg-purple-500/35'
-                : 'border-purple-400/50 text-purple-100 bg-purple-500/15 hover:bg-purple-500/25'}`}
-        >
-            <Link2 className="w-4 h-4 shrink-0" />
-            {/* Icon only when the Assembly Line header is narrow (Focus) */}
-            <span className="hidden @3xl/al:inline whitespace-nowrap">{label}</span>
-            {links.length > 0 && (
-                <span className="px-1.5 rounded-full bg-purple-300/25 text-[11px] text-white tabular-nums" title={`${ready} of ${links.length} links read`}>
-                    {ready}/{links.length}
-                </span>
-            )}
-            {links.length > ready && !open && <span className="w-1.5 h-1.5 rounded-full bg-amber-400" title="A link isn't read yet" />}
-        </button>
-    );
-}
-
 /**
  * The campaign's context: up to 5 links (read once by the server, stored in
- * `brief.contextPages`) and free-text notes. The copywriter reads them for
- * every ad in the campaign. Stays mounted while closed so a read in progress
- * still shows as reading when it's reopened.
+ * `brief.contextPages`) and free-text notes. Lives inside the Copywriter
+ * workbench drawer and stays mounted while closed so a read in progress
+ * still shows as reading when reopened.
  */
 export function CampaignContextPanel({ brief, onBriefChange, otherCampaigns, open, onClose }: {
     brief: CampaignBrief;
@@ -158,17 +127,17 @@ export function CampaignContextPanel({ brief, onBriefChange, otherCampaigns, ope
     if (!open) return null;
 
     return (
-        <div className="@container flex-shrink-0 max-h-[55vh] overflow-y-auto px-6 pl-5 py-4 border-b border-purple-500/20 bg-purple-500/[0.03]">
-            <div className="flex items-start justify-between gap-3 mb-3">
+        <div className="@container flex-shrink-0 max-h-[48vh] overflow-y-auto px-3 py-3 border-b border-purple-500/20 bg-purple-500/[0.04]">
+            <div className="flex items-start justify-between gap-2 mb-2.5">
                 <div>
-                    <h3 className="text-sm font-semibold text-foreground">Campaign Context</h3>
-                    <p className="text-[11px] text-foreground-subtle">The copywriter reads these for every ad in this campaign.</p>
+                    <h3 className="text-xs font-semibold text-foreground">Campaign Context</h3>
+                    <p className="text-[11px] text-foreground-subtle">Links and notes read for every ad in this campaign.</p>
                 </div>
-                <button onClick={onClose} className="shrink-0 flex items-center gap-1 h-8 px-2.5 rounded-lg text-xs text-foreground-muted hover:text-foreground hover:bg-background-tertiary transition-colors">
+                <button onClick={onClose} className="shrink-0 flex items-center gap-1 h-7 px-2 rounded-md text-[11px] text-foreground-muted hover:text-foreground hover:bg-background-tertiary transition-colors">
                     <ChevronUp className="w-3.5 h-3.5" /> Done
                 </button>
             </div>
-            <div className="grid grid-cols-1 @2xl:grid-cols-2 gap-4">
+            <div className="grid grid-cols-1 @xl:grid-cols-2 gap-3">
                 <div className="space-y-2">
                     <div className="flex items-center justify-between">
                         <p className="text-xs font-medium text-foreground">Links <span className="text-foreground-subtle font-normal">· product pages, landing pages, reviews</span></p>

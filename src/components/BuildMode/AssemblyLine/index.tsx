@@ -35,9 +35,6 @@ interface AssemblyLineProps {
     onAimCopywriter?: (rowId: string) => void;
     /** Working in a row (a click or focus inside it) makes it the selected ad. */
     onSelectRow?: (rowId: string) => void;
-    /** The campaign's Context: a button beside New ad and the panel it opens under the header. */
-    contextButton?: React.ReactNode;
-    contextPanel?: React.ReactNode;
     /** Focus: one ad at a time (the selected ad). All: every row. */
     view?: AssemblyView;
     onViewChange?: (view: AssemblyView) => void;
@@ -68,8 +65,6 @@ export function AssemblyLine({
     copyTargetRowId,
     onAimCopywriter,
     onSelectRow,
-    contextButton,
-    contextPanel,
     view = 'all',
     onViewChange,
 }: AssemblyLineProps) {
@@ -167,7 +162,6 @@ export function AssemblyLine({
                                 {cachedDriveAssets.length} assets loaded
                             </span>
                         )}
-                        {contextButton}
                         <button
                             onClick={onAddRow}
                             className="h-9 flex items-center gap-2 px-3 rounded-lg bg-blue-500 hover:bg-blue-600 transition-colors text-sm font-semibold text-white"
@@ -178,8 +172,6 @@ export function AssemblyLine({
                     </div>
                 </div>
             </div>
-
-            {contextPanel}
 
             {/* Scrollable Content Area */}
             <div className={`flex-1 min-h-0 overflow-y-auto ${focus ? 'p-4' : 'p-6'}`}>

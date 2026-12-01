@@ -10,9 +10,12 @@ import { AdSetupSettings } from './AdSetupSettings';
 import { ArchivedCampaigns } from './ArchivedCampaigns';
 import { UsageSettings } from './UsageSettings';
 
+export type SettingsTabId = 'connections' | 'adsetup' | 'brand' | 'usage' | 'archived';
+
 interface SettingsModalProps {
     isOpen: boolean;
     onClose: () => void;
+    initialTab?: SettingsTabId;
     settings: GlobalPromptSettings;
     onSave: (settings: GlobalPromptSettings) => Promise<void>;
     // Campaign archiving props
@@ -22,7 +25,7 @@ interface SettingsModalProps {
     savingCampaigns?: boolean;
 }
 
-type TabId = 'connections' | 'adsetup' | 'brand' | 'usage' | 'archived';
+type TabId = SettingsTabId;
 
 const TABS: { id: TabId; label: string; icon: React.ReactNode }[] = [
     { id: 'connections', label: 'Connections', icon: <Link className="w-4 h-4" /> },
@@ -38,6 +41,7 @@ const SAVED_TABS: TabId[] = ['adsetup', 'brand', 'archived'];
 export function SettingsModal({
     isOpen,
     onClose,
+    initialTab = 'connections',
     settings,
     onSave,
     archivedCampaigns,
@@ -45,7 +49,7 @@ export function SettingsModal({
     onDeleteCampaign,
     savingCampaigns = false,
 }: SettingsModalProps) {
-    const [activeTab, setActiveTab] = useState<TabId>('connections');
+    const [activeTab, setActiveTab] = useState<TabId>(initialTab);
     const [localSettings, setLocalSettings] = useState<GlobalPromptSettings>(settings);
     const [isSaving, setIsSaving] = useState(false);
     const [hasChanges, setHasChanges] = useState(false);
@@ -58,6 +62,7 @@ export function SettingsModal({
     if (isOpen !== wasOpen) {
         setWasOpen(isOpen);
         if (isOpen) {
+            setActiveTab(initialTab);
             setLocalSettings(settings);
             setSeenSettings(settings);
             setHasChanges(false);

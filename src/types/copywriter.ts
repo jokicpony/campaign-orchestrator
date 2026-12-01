@@ -28,6 +28,14 @@ export interface CopyCampaignContext {
     topCopy: CopyWinner[];
 }
 
+/** A reusable copywriter angle/prompt preset saved in team settings. */
+export interface CopyAnglePreset {
+    id: string;
+    label: string;
+    hint?: string;
+    text: string;
+}
+
 /** What the copywriter knows about the row it's writing for. */
 export interface CopyRowContext {
     label: string;                         // "01 · Holiday Sale"
@@ -35,6 +43,7 @@ export interface CopyRowContext {
     cardCount?: number;                    // Carousel cards (assets)
     callToAction?: string;
     destinationUrl?: string | null;
+    creativeNote?: string;                 // Optional 1-line note on what happens visually in the creative
     winners: CopyWinner[];
     existing: { type: 'headline' | 'primary_text'; text: string }[];
     destinationPage?: { title: string; text: string };

@@ -8,7 +8,7 @@ import { useThumbnailResolver } from '@/hooks/useThumbnailResolver';
 import { CampaignTabs } from '@/components/CampaignTabs';
 import { BuildMode } from '@/components/BuildMode';
 import { ReviewMode } from '@/components/ReviewMode';
-import { SettingsModal } from '@/components/Settings';
+import { SettingsModal, type SettingsTabId } from '@/components/Settings';
 import { LogIn, Loader2 } from 'lucide-react';
 
 export default function Home() {
@@ -38,6 +38,7 @@ export default function Home() {
 
   const [mode, setMode] = useState<'build' | 'review'>('build');
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId>('connections');
 
   // Local optimistic campaign state + campaign-bound debounced save refs
   const [localCampaignState, setLocalCampaignState] = useState<Campaign | null>(null);
@@ -64,6 +65,14 @@ export default function Home() {
       setLocalCampaignState(currentCampaign);
     }
   }
+  useEffect(() => {
+    // Switching campaigns clears any failed-save latch from the previous campaign
+    // so live updates on the newly opened campaign aren't stuck behind it.
+    saveFailedRef.current = false;
+    if (savesInFlightRef.current === 0 && !hasPendingEditsRef.current) {
+      setHasPendingEdits(false);
+    }
+  }, [activeCampaignId]);
   useLayoutEffect(() => {
     localCampaignRef.current = localCampaignState;
   }, [localCampaignState]);
@@ -197,10 +206,15 @@ export default function Home() {
     await renameCampaign(id, newName);
   }, [renameCampaign]);
 
-  const handleOpenSettings = useCallback(() => {
+  const handleOpenSettings = useCallback((tab: SettingsTabId = 'connections') => {
+    setSettingsTab(tab);
     setIsSettingsOpen(true);
     reloadGlobalSettings();
   }, [reloadGlobalSettings]);
+
+  const handleOpenCopywriterSettings = useCallback(() => {
+    handleOpenSettings('brand');
+  }, [handleOpenSettings]);
 
   // Handle row updates for review mode (status, comments) — computes next rows
   // outside setState so React StrictMode never double-fires debouncedSave.
@@ -322,7 +336,7 @@ export default function Home() {
         onReorderCampaigns={reorderCampaigns}
         mode={mode}
         onToggleMode={() => setMode(mode === 'build' ? 'review' : 'build')}
-        onOpenSettings={handleOpenSettings}
+        onOpenSettings={() => handleOpenSettings('connections')}
         saving={saving}
       />
 
@@ -345,6 +359,7 @@ export default function Home() {
             onUpdateCampaign={handleUpdateDisplayCampaign}
             globalSettings={globalSettings}
             otherCampaigns={otherCampaigns}
+            onOpenCopywriterSettings={handleOpenCopywriterSettings}
           />
         ) : mode === 'review' && displayCampaign ? (
           <ReviewMode
@@ -366,6 +381,7 @@ export default function Home() {
       <SettingsModal
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
+        initialTab={settingsTab}
         settings={globalSettings}
         onSave={async (settings) => {
           await updateGlobalSettings(settings);

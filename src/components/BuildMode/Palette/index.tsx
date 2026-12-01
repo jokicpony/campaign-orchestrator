@@ -2,13 +2,12 @@
 
 import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { ChevronRight, Paintbrush, Download, Loader2, Search, X, Trash2, Sparkles, Columns2, PanelRightClose, TrendingUp, PenLine } from 'lucide-react';
+import { ChevronRight, Paintbrush, Download, Loader2, Search, X, Trash2, Sparkles, Columns2, PanelRightClose, TrendingUp } from 'lucide-react';
 import type { AdRow, CopyItem } from '@/types';
 import { rowLabel, usableSlots } from '@/lib/ai/rowContext';
 import { HistoricalWins } from './HistoricalWins';
 import { ActivePalette } from './ActivePalette';
-import { WriteYourOwn } from './WriteYourOwn';
-import type { CopyTarget } from '../CopyTarget';
+import type { CopyTarget, UseCopyResult } from '../CopyTarget';
 import { COPY_TYPE } from '@/components/copyType';
 import { TOP_COPY_MAX_PER_TYPE, TOP_COPY_SPEND_SHARE } from '@/lib/meta/topCopy';
 import { DEFAULT_ACTIVE_VIEW, type ActiveView, type CopyUsage } from '@/lib/activePalette';
@@ -37,12 +36,11 @@ interface PaletteProps {
     targetRowId: string | null;
     onTargetRow: (rowId: string) => void;
     target: CopyTarget;
-    // Tabs are controlled so a row's sparkle button can open the copywriter
+    /** Add a copy item to every ad with a free slot. */
+    onUseAll?: (item: CopyItem) => UseCopyResult;
+    // Single-level tabs: Copywriter, Top performers, Library (Active + Write your own)
     tab: PaletteTab;
     onTabChange: (tab: PaletteTab) => void;
-    /** Which part of the Copy tab shows: Top performers (the default), the copywriter, or Write your own. */
-    copyView: CopyView;
-    onCopyViewChange: (view: CopyView) => void;
     // Wide = split screen with the rows
     isWide: boolean;
     onToggleWide: () => void;
@@ -52,18 +50,12 @@ interface PaletteProps {
     docked?: boolean;
 }
 
-export type PaletteTab = 'copy' | 'active';
-export type CopyView = 'top' | 'write' | 'own';
-
-const COPY_VIEWS: { id: CopyView; label: string; icon: React.ElementType }[] = [
-    { id: 'top', label: 'Top performers', icon: TrendingUp },
-    { id: 'write', label: 'Copywriter', icon: Sparkles },
-    { id: 'own', label: 'Write your own', icon: PenLine },
-];
+export type PaletteTab = 'write' | 'top' | 'library';
 
 const TAB_META: { id: PaletteTab; label: string; icon: React.ElementType }[] = [
-    { id: 'copy', label: 'Copy', icon: Sparkles },
-    { id: 'active', label: 'Active', icon: Paintbrush },
+    { id: 'write', label: 'Copywriter', icon: Sparkles },
+    { id: 'top', label: 'Top performers', icon: TrendingUp },
+    { id: 'library', label: 'Library', icon: Paintbrush },
 ];
 
 export function Palette({
@@ -86,10 +78,9 @@ export function Palette({
     targetRowId,
     onTargetRow,
     target,
+    onUseAll,
     tab: activeTab,
     onTabChange: setActiveTab,
-    copyView,
-    onCopyViewChange,
     isWide,
     onToggleWide,
     copywriter,
@@ -185,8 +176,6 @@ export function Palette({
         </div>
     ) : null;
 
-    const showCopy = !isCollapsed && activeTab === 'copy';
-
     return (
         <aside
             style={docked ? undefined : { width: isCollapsed ? 48 : isWide ? '50%' : 360 }}
@@ -221,7 +210,7 @@ export function Palette({
                         <button
                             key={t.id}
                             onClick={() => { setActiveTab(t.id); onToggleCollapse(); }}
-                            className={`p-2 rounded-lg transition-colors ${t.id === 'copy' ? 'text-purple-300 hover:bg-purple-500/10' : 'text-foreground-muted hover:text-foreground hover:bg-background-tertiary'}`}
+                            className={`p-2 rounded-lg transition-colors ${t.id === 'write' ? 'text-purple-300 hover:bg-purple-500/10' : 'text-foreground-muted hover:text-foreground hover:bg-background-tertiary'}`}
                             aria-label={`Open ${t.label}`}
                             title={t.label}
                         >
@@ -230,43 +219,50 @@ export function Palette({
                     ))}
                 </div>
             ) : (
-                /* One row: the tabs, then Split and collapse */
-                <div className="flex items-stretch h-11 pl-1 pr-3 border-b border-border">
-                    {TAB_META.map(t => (
-                        <button
-                            key={t.id}
-                            onClick={() => setActiveTab(t.id)}
-                            className={`flex items-center gap-1.5 px-3 text-[13px] font-medium transition-colors relative ${activeTab === t.id
-                                ? 'text-foreground'
-                                : 'text-foreground-muted hover:text-foreground'
-                                }`}
-                        >
-                            <t.icon className={`w-4 h-4 shrink-0 ${t.id === 'copy' ? 'text-purple-400' : ''}`} />
-                            <span>{t.label}</span>
-                            {t.id === 'active' && activeItems.length > 0 && (
-                                <span className="px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-accent-primary text-white">
-                                    {activeItems.length}
-                                </span>
-                            )}
-                            {activeTab === t.id && (
-                                <motion.div
-                                    layoutId="paletteTab"
-                                    className={`absolute bottom-0 left-2 right-2 h-0.5 ${t.id === 'copy' ? 'bg-purple-400' : 'bg-accent-primary'}`}
-                                />
-                            )}
-                        </button>
-                    ))}
-                    <div className={docked ? 'hidden' : 'ml-auto flex items-center gap-1.5 shrink-0'}>
+                /* Single top tab strip: Copywriter, Top performers, Library */
+                <div className="flex items-stretch h-11 pl-1 pr-2 border-b border-border" role="tablist" aria-label="Copy workbench">
+                    {TAB_META.map(t => {
+                        const badge = t.id === 'top' ? historicalItems.length : t.id === 'library' ? activeItems.length : 0;
+                        return (
+                            <button
+                                key={t.id}
+                                role="tab"
+                                aria-selected={activeTab === t.id}
+                                onClick={() => setActiveTab(t.id)}
+                                className={`flex items-center gap-1.5 px-2.5 text-xs font-medium transition-colors relative whitespace-nowrap ${activeTab === t.id
+                                    ? 'text-foreground'
+                                    : 'text-foreground-muted hover:text-foreground'}`}
+                            >
+                                <t.icon className={`w-3.5 h-3.5 shrink-0 ${t.id === 'write' ? 'text-purple-400' : ''}`} />
+                                <span>{t.label}</span>
+                                {badge > 0 && (
+                                    <span className={`px-1.5 py-0.5 text-[10px] font-semibold rounded-full tabular-nums ${activeTab === t.id
+                                        ? 'bg-accent-primary/20 text-accent-primary'
+                                        : 'bg-background-tertiary text-foreground-muted'}`}
+                                    >
+                                        {badge}
+                                    </span>
+                                )}
+                                {activeTab === t.id && (
+                                    <motion.div
+                                        layoutId="paletteTab"
+                                        className={`absolute bottom-0 left-2 right-2 h-0.5 ${t.id === 'write' ? 'bg-purple-400' : 'bg-accent-primary'}`}
+                                    />
+                                )}
+                            </button>
+                        );
+                    })}
+                    <div className={docked ? 'hidden' : 'ml-auto flex items-center gap-1 shrink-0'}>
                         <button
                             onClick={onToggleWide}
-                            className={`flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs font-medium transition-all ${isWide
+                            className={`flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium transition-all ${isWide
                                 ? 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
                                 : 'bg-background-tertiary text-foreground-muted hover:bg-amber-500/10 hover:text-amber-300'}`}
                             title={isWide ? 'Back to a narrow palette' : 'Split the screen between the rows and the palette'}
                             aria-pressed={isWide}
                         >
-                            <Columns2 className="w-4 h-4" />
-                            <span>{isWide ? 'Narrow' : 'Split'}</span>
+                            <Columns2 className="w-3.5 h-3.5" />
+                            <span className="hidden @md/palette:inline">{isWide ? 'Narrow' : 'Split'}</span>
                         </button>
                         <button
                             onClick={onToggleCollapse}
@@ -280,53 +276,32 @@ export function Palette({
                 </div>
             )}
 
-            {/* The selected ad: shared by every tab */}
+            {/* The selected ad: shared by every tab when not docked in Focus */}
             {!isCollapsed && !docked && <SelectedAdBar rows={rows} targetRowId={targetRowId} onTargetRow={onTargetRow} />}
 
-            {/* Copy: Top performers, the copywriter or your own, one at a time at full width */}
-            <div className={showCopy ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
-                <div className="flex items-center gap-1 m-2 p-0.5 rounded-lg bg-background-tertiary" role="tablist" aria-label="Copy source">
-                    {COPY_VIEWS.map(v => (
-                        <button
-                            key={v.id}
-                            role="tab"
-                            aria-selected={copyView === v.id}
-                            onClick={() => onCopyViewChange(v.id)}
-                            className={`flex-1 min-w-0 flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${copyView === v.id
-                                ? 'bg-background text-foreground shadow-sm'
-                                : 'text-foreground-muted hover:text-foreground'}`}
-                        >
-                            <v.icon className={`w-3.5 h-3.5 shrink-0 hidden @sm/palette:block ${v.id === 'write' ? 'text-purple-400' : ''}`} />
-                            <span className="truncate">{v.label}</span>
-                        </button>
-                    ))}
-                </div>
-
-                <div className={copyView === 'top' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
-                    <HistoricalWins
-                        items={historicalItems}
-                        onRiff={onRiff}
-                        target={target}
-                        actions={importActions}
-                        below={importPanel}
-                        emptyHint={metaConnected
-                            ? 'Import your top-spending copy from Meta.'
-                            : 'Connect Meta in Settings to import your top-spending copy.'}
-                    />
-                </div>
-
-                {/* Always mounted, so the conversation survives tab switches and collapsing */}
-                <div className={copyView === 'write' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
-                    {copywriter}
-                </div>
-
-                {copyView === 'own' && (
-                    <WriteYourOwn target={target} activeItems={activeItems} />
-                )}
+            {/* Copywriter: always mounted so state and in-flight context/generation survive tab switches */}
+            <div className={!isCollapsed && activeTab === 'write' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
+                {copywriter}
             </div>
 
-            {/* Active: this campaign's copy, at a glance */}
-            {!isCollapsed && activeTab === 'active' && (
+            {/* Top performers */}
+            <div className={!isCollapsed && activeTab === 'top' ? 'flex-1 min-h-0 flex flex-col' : 'hidden'}>
+                <HistoricalWins
+                    items={historicalItems}
+                    onRiff={onRiff}
+                    target={target}
+                    onUseAll={onUseAll}
+                    rowCount={rows.length}
+                    actions={importActions}
+                    below={importPanel}
+                    emptyHint={metaConnected
+                        ? 'Import your top-spending copy from Meta.'
+                        : 'Connect Meta in Settings to import your top-spending copy.'}
+                />
+            </div>
+
+            {/* Library: Write your own + Active campaign copy */}
+            {!isCollapsed && activeTab === 'library' && (
                 <div className="flex-1 overflow-y-auto">
                     <ActivePalette
                         items={activeItems}
@@ -341,6 +316,7 @@ export function Palette({
                         targetRowId={targetRowId}
                         onTargetRow={onTargetRow}
                         target={target}
+                        onUseAll={onUseAll}
                     />
                 </div>
             )}

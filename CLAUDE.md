@@ -92,9 +92,11 @@ src/
     url.ts         — safe http(s) URL validation for clickable links
   types/           — index.ts (rows, settings), copywriter.ts, ad-types.ts
 functions/transcode-and-upload/ — Cloud Function (deployed separately with deploy.sh)
-scripts/           — test-multi-media.mts, test-copywriter.mts, test-top-performers.mts,
-                     test-request-ids.mts, test-active-palette.mts,
-                     test-campaign-retention.mts, test-row-issues.mts (npm test),
+scripts/           — test-multi-media.mts, test-ad-creatives.mts,
+                     test-security-primitives.mts, test-copywriter.mts,
+                     test-top-performers.mts, test-request-ids.mts,
+                     test-active-palette.mts, test-campaign-retention.mts,
+                     test-row-issues.mts (npm test),
                      probe-multi-media.mts (live Meta probe)
 firestore.rules    — client access rules + team allowlist (deploy by hand)
 storage.rules      — thumbnail-cache rules, same allowlist (deploy by hand)
@@ -121,7 +123,7 @@ storage.rules      — thumbnail-cache rules, same allowlist (deploy by hand)
 npm run dev     # dev server (http://localhost:3000)
 npm run build   # production build
 npm run lint    # ESLint
-npm test        # 7 offline test suites (Node 22.6+)
+npm test        # 9 offline test suites (Node 22.6+)
 npx firebase-tools deploy --only firestore:rules,storage --project <your-project-id>
 node --experimental-strip-types --no-warnings scripts/probe-multi-media.mts <cmd> --from-firestore <name>
                 # live Meta probe — validate/matrix create nothing; create makes one PAUSED ad

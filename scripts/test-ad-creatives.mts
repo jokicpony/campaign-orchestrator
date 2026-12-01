@@ -26,6 +26,7 @@ import {
 } from '../src/lib/meta/publishHelpers.ts';
 import { CAROUSEL_MAX_CARDS } from '../src/types/ad-types.ts';
 import { buildMediaSourcingSpec, buildPlacementSpec } from '../src/lib/meta/multiMedia.ts';
+import { isMetaRateLimit, looksRateLimited, RATE_LIMIT_ADVICE } from '../src/lib/meta/rateLimit.ts';
 
 // Constant parity
 assert.equal(CREATIVE_CAROUSEL_MAX_CARDS, CAROUSEL_MAX_CARDS);
@@ -220,7 +221,15 @@ assert.equal(getPublishSlotText({ masterItem: { text: 'Master' }, isCustomized: 
 assert.equal(getPublishSlotText({ masterItem: { text: 'Master' }, isCustomized: true, localText: '' }), '');
 
 assert.match(classifyPublishError({ code: 'TOKEN_STORE_UNAVAILABLE' }), /503/);
-assert.match(classifyPublishError({ errorCode: 17 }), /10–15 minutes/);
+assert.equal(classifyPublishError({ errorCode: 17 }), RATE_LIMIT_ADVICE);
+assert.equal(classifyPublishError({ errorCode: '80010' }), RATE_LIMIT_ADVICE);
+assert.equal(classifyPublishError({ error: 'Meta request limit' }), RATE_LIMIT_ADVICE);
+// Parity between publishHelpers and rateLimit.ts
+for (const code of [4, 17, 32, 613, 80000, 80007, 80010, 80014, '17', '80004']) {
+    assert.equal(isMetaRateLimit(code), true, String(code));
+    assert.equal(classifyPublishError({ errorCode: code }), RATE_LIMIT_ADVICE, String(code));
+}
+assert.equal(looksRateLimited('Meta request limit'), true);
 assert.match(classifyPublishError({ errorCode: 190 }), /expired/i);
 assert.match(classifyPublishError({ errorCode: 102 }), /expired/i);
 assert.match(classifyPublishError({ error: 'Video failed processing on Meta' }), /Re-upload/);

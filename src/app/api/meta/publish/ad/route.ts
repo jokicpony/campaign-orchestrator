@@ -66,7 +66,11 @@ async function createCreativeThenAd(opts: {
         });
         return metaErrorResponse(creativeRes.data, creativeRes.status, `Failed to create ${label} ad creative (${creativeRes.status})`);
     }
-    const creativeId = creativeRes.data.id!;
+    const creativeId = creativeRes.data.id;
+    if (!creativeId) {
+        logger.error('publish', `AdCreative response missing id (${label})`, { sid, data: creativeRes.data });
+        return NextResponse.json({ error: `Meta returned no creative id for ${label} ad`, sid }, { status: 502 });
+    }
     logger.info('publish', `AdCreative created (${label})`, { sid, creativeId });
 
     const adPayload = buildAdFromCreativeIdPayload({ adName, adSetId, creativeId, pixelId });
@@ -75,7 +79,7 @@ async function createCreativeThenAd(opts: {
         accessToken,
         { form: adPayload, timeoutMs: 45_000 }
     );
-    if (!adRes.ok) {
+    if (!adRes.ok || !adRes.data.id) {
         logger.error('publish', `Ad creation error (${label})`, {
             sid,
             metaError: serializeMetaError(adRes.data),
@@ -168,7 +172,7 @@ async function publishSized(opts: {
         accessToken,
         { form: adPayload, timeoutMs: 45_000 }
     );
-    if (!adRes.ok) {
+    if (!adRes.ok || !adRes.data.id) {
         logger.error('publish', `Ad creation error (single ${type}, placement rules)`, {
             sid,
             metaError: serializeMetaError(adRes.data),
@@ -176,7 +180,7 @@ async function publishSized(opts: {
         });
         return metaErrorResponse(adRes.data, adRes.status, `Failed to create the ${type} ad (${adRes.status})`);
     }
-    const adId = adRes.data.id!;
+    const adId = adRes.data.id;
 
     // Read back the stored media and rules; a shortfall becomes a warning
     const warnings: string[] = [];
@@ -468,13 +472,13 @@ export async function POST(request: NextRequest) {
                 accessToken,
                 { form: adPayload, timeoutMs: 45_000 }
             );
-            if (!adRes.ok) {
+            if (!adRes.ok || !adRes.data.id) {
                 logger.error('publish', 'Ad creation error (multi-media path)', {
                     sid, metaError: serializeMetaError(adRes.data), payload: adPayload,
                 });
                 return metaErrorResponse(adRes.data, adRes.status, `Failed to create multi-media ad (${adRes.status})`);
             }
-            const adId = adRes.data.id!;
+            const adId = adRes.data.id;
 
             // Read back what Meta actually stored and compare item-by-item.
             let mediaPersisted: number | null = null;

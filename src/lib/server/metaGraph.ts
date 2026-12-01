@@ -81,7 +81,7 @@ export function metaErrorResponse(
         );
     }
 
-    const httpStatus = opts?.defaultStatus ?? (status || 500);
+    const httpStatus = opts?.defaultStatus ?? (status >= 400 ? status : 502);
     return NextResponse.json(
         {
             error: data.error?.message || fallback,

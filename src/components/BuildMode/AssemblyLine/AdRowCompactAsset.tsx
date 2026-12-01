@@ -86,7 +86,8 @@ export function AdRowCompactAsset({
         );
     }
 
-    const displayedAsset = assets[displayedAssetIndex] || assets[0];
+    const safeIndex = Math.min(displayedAssetIndex, assets.length - 1);
+    const displayedAsset = assets[safeIndex] || assets[0];
     const hasMultipleAssets = assets.length > 1;
 
     return (
@@ -189,24 +190,24 @@ export function AdRowCompactAsset({
                 </div>
                 {hasMultipleAssets && (
                     <span className="absolute -top-2 -right-2 px-1.5 py-0.5 rounded-full bg-accent-primary text-[10px] font-bold">
-                        {displayedAssetIndex + 1}/{assets.length}
+                        {safeIndex + 1}/{assets.length}
                     </span>
                 )}
             </div>
             {hasMultipleAssets && (
                 <div className="flex items-center gap-2">
                     <button
-                        onClick={() => onSelectIndex((displayedAssetIndex - 1 + assets.length) % assets.length)}
+                        onClick={() => onSelectIndex((safeIndex - 1 + assets.length) % assets.length)}
                         className="p-1 rounded hover:bg-white/10 transition-colors"
                         title="Previous asset"
                     >
                         <ChevronLeft className="w-4 h-4 text-foreground-muted" />
                     </button>
                     <span className="text-xs text-foreground-muted">
-                        {displayedAssetIndex + 1} / {assets.length}
+                        {safeIndex + 1} / {assets.length}
                     </span>
                     <button
-                        onClick={() => onSelectIndex((displayedAssetIndex + 1) % assets.length)}
+                        onClick={() => onSelectIndex((safeIndex + 1) % assets.length)}
                         className="p-1 rounded hover:bg-white/10 transition-colors"
                         title="Next asset"
                     >

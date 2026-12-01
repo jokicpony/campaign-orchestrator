@@ -5,14 +5,16 @@
  */
 import type { CallToAction } from '../../types';
 
-// Keep rate-limit checks self-contained (matching rateLimit.ts) so offline tests
-// can load this file directly with `--experimental-strip-types` without value imports.
-const RATE_LIMIT_CODES = new Set([4, 17, 32, 613, 80000, 80001, 80002, 80003, 80004, 80005, 80006, 80008, 80009, 80014]);
-const RATE_LIMIT_TEXT = /request limit reached|too many calls|rate limit|reduce the amount of data/i;
-const RATE_LIMIT_MESSAGE = 'Meta temporarily limited requests on your account. Wait 10–15 minutes, then publish again — retrying sooner keeps the limit active.';
+// Keep rate-limit checks self-contained (verified in test-ad-creatives.mts to
+// match rateLimit.ts) so offline tests can load this file with zero value imports.
+const RATE_LIMIT_TEXT = /request limit|too many calls|rate limit/i;
+const RATE_LIMIT_MESSAGE =
+    "Meta's request limit was hit, so the rest of the batch wasn't started. Wait 10–15 minutes, then publish again (ads already published are skipped).";
 
 function isRateLimitCode(code: unknown): boolean {
-    return typeof code === 'number' && RATE_LIMIT_CODES.has(code);
+    const n = typeof code === 'string' ? Number(code) : code;
+    if (typeof n !== 'number' || !Number.isFinite(n)) return false;
+    return n === 4 || n === 17 || n === 32 || n === 613 || (n >= 80000 && n <= 80014);
 }
 function isRateLimitText(message: unknown): boolean {
     return typeof message === 'string' && RATE_LIMIT_TEXT.test(message);

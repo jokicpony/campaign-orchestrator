@@ -5,7 +5,7 @@ import { authedFetch } from '@/lib/api/authedFetch';
 import { startMetaOAuth } from '@/lib/meta/startMetaOAuth';
 import { motion, AnimatePresence } from 'framer-motion';
 import { X, ChevronRight, ChevronLeft, Loader2, CheckCircle, AlertCircle, StopCircle } from 'lucide-react';
-import { AdRow, CallToAction, GlobalPromptSettings } from '@/types';
+import { AdRow, GlobalPromptSettings } from '@/types';
 import { CAROUSEL_MIN_CARDS, isSingleAdType } from '@/types/ad-types';
 import { buildStacks, publishedAssets, singleAdSizes, VARIANT_FILE_TAGS } from '@/lib/meta/multiMedia';
 import { CampaignTargetStep } from './CampaignTargetStep';
@@ -16,6 +16,34 @@ import { ConnectionStatus } from './ConnectionStatus';
 import { useMetaConnection } from '@/hooks';
 import { useAuth } from '@/components/AuthContext';
 import { isMetaRateLimit, looksRateLimited, RATE_LIMIT_ADVICE } from '@/lib/meta/rateLimit';
+import {
+    classifyPublishError,
+    computeAssetFileName,
+    deriveAdSetDefaults,
+    getPublishSlotText,
+    makeInitialSettings,
+    rawPublishError,
+    runPool,
+    type AdPublishResult,
+    type PublishProgress,
+    type WizardSettings,
+} from '@/lib/meta/publishHelpers';
+
+export type {
+    AdPublishResult,
+    AdSetMode,
+    BudgetLevel,
+    CampaignObjective,
+    CampaignTargetType,
+    CampaignType,
+    ConversionEvent,
+    CreativeEnhancements,
+    OptimizationGoal,
+    PublishProgress,
+    SpecialAdCategory,
+    WizardSettings,
+} from '@/lib/meta/publishHelpers';
+export { deriveAdSetDefaults };
 
 // How many ads to publish concurrently. Each ad's pipeline (Drive→Meta asset
 // transfers + ad creation, which may wait minutes for Meta to process a video) runs
@@ -33,147 +61,6 @@ const VIDEO_EXTRA_WAITS = 2;
 
 // Assets inside one ad that transfer at once (on top of PUBLISH_CONCURRENCY ads).
 const ASSET_CONCURRENCY = 4;
-
-/**
- * Run `worker` over `items` with at most `limit` in flight at once. Results are
- * written back by index (order preserved); an item skipped because `shouldStop`
- * fired is left `undefined`. In-flight work always finishes — stopping only
- * prevents NEW items from starting, matching the wizard's "finish current,
- * skip the rest" semantics.
- */
-async function runPool<T, R>(
-    items: T[],
-    limit: number,
-    worker: (item: T, index: number) => Promise<R>,
-    shouldStop?: () => boolean,
-): Promise<(R | undefined)[]> {
-    const results: (R | undefined)[] = new Array(items.length);
-    let next = 0;
-    const runWorker = async () => {
-        while (next < items.length) {
-            if (shouldStop?.()) return;
-            const i = next++; // synchronous between awaits — no race on `next`
-            results[i] = await worker(items[i], i);
-        }
-    };
-    await Promise.all(
-        Array.from({ length: Math.min(limit, items.length) }, runWorker)
-    );
-    return results;
-}
-
-// ============================================
-// Types for Wizard State
-// ============================================
-
-export type CampaignTargetType = 'new' | 'existing';
-export type CampaignType = 'ASC' | 'STANDARD';
-export type CampaignObjective =
-    | 'OUTCOME_AWARENESS'
-    | 'OUTCOME_ENGAGEMENT'
-    | 'OUTCOME_TRAFFIC'
-    | 'OUTCOME_LEADS'
-    | 'OUTCOME_SALES'
-    | 'OUTCOME_APP_PROMOTION';
-export type OptimizationGoal =
-    // Awareness
-    | 'REACH'
-    | 'THRUPLAY'
-    | 'AD_RECALL_LIFT'
-    // Engagement
-    | 'POST_ENGAGEMENT'
-    | 'TWO_SECOND_CONTINUOUS_VIDEO_VIEWS'
-    // Traffic
-    | 'LANDING_PAGE_VIEWS'
-    | 'LINK_CLICKS'
-    // Leads
-    | 'LEAD_GENERATION'
-    | 'QUALITY_LEAD'
-    | 'CONVERSATIONS'
-    // Sales
-    | 'OFFSITE_CONVERSIONS'
-    | 'VALUE';
-export type SpecialAdCategory = 'FINANCIAL_PRODUCTS_SERVICES' | 'EMPLOYMENT' | 'HOUSING' | 'ISSUES_ELECTIONS_POLITICS';
-export type ConversionEvent = 'PURCHASE' | 'ADD_TO_CART' | 'INITIATE_CHECKOUT' | 'COMPLETE_REGISTRATION' | 'LEAD' | 'OTHER';
-export type BudgetLevel = 'campaign' | 'adset';
-
-export interface CreativeEnhancements {
-    enhance_cta: boolean;
-    adapt_to_placement: boolean;
-    product_extensions: boolean;
-    video_auto_crop: boolean;
-    show_summary: boolean;
-    inline_comment: boolean;
-    image_brightness_and_contrast: boolean;
-    reveal_details_over_time: boolean;
-    site_extensions: boolean;
-    text_optimizations: boolean;
-    image_animation: boolean;
-    add_text_overlay: boolean;
-    image_templates: boolean;
-    image_touchups: boolean;
-}
-
-export type AdSetMode = 'existing' | 'new';
-
-export interface WizardSettings {
-    // Step 1: Campaign Target
-    targetType: CampaignTargetType;
-    existingCampaignId?: string;
-    existingCampaignName?: string;
-    existingCampaignObjective?: string; // Objective of the selected existing campaign
-    existingCampaignIsCBO?: boolean;    // Campaign manages budget (CBO) — new ad sets must not set one
-    existingCampaignSpecialAdCategories?: string[]; // Campaign's special ad categories — restrict new ad set targeting
-    adSetMode?: AdSetMode;              // For existing campaigns: reuse an ad set or create a new one
-    newAdSetName?: string;              // Name for the ad set when adSetMode === 'new'
-    existingAdSetId?: string;
-    existingAdSetName?: string;
-
-    // Step 2: Configuration (for new campaigns)
-    campaignName: string;
-    campaignType: CampaignType;
-    adSetName: string;
-    objective: CampaignObjective;
-    optimizationGoal: OptimizationGoal;
-    dailyBudget: number; // in dollars
-    budgetLevel: BudgetLevel; // 'campaign' = CBO, 'adset' = ad set level budget
-    specialAdCategories: SpecialAdCategory[];
-    pixelId?: string; // Required for OUTCOME_SALES/OFFSITE_CONVERSIONS campaigns
-    conversionEvent: ConversionEvent; // What conversion to optimize for (default: PURCHASE)
-    useIncrementalAttribution: boolean; // Meta incremental attribution optimization
-    enhancements: CreativeEnhancements; // Advantage+ creative enhancement toggles
-    scheduledStartDate?: string; // ISO 8601 start date for the ad set (undefined = start when activated)
-
-    // Step 3: Per-ad overrides (indexed by ad row ID)
-    adOverrides: Record<string, {
-        destinationUrl?: string;
-        callToAction?: CallToAction;
-    }>;
-    // Global defaults for Step 3
-    destinationUrl?: string;
-    callToAction?: CallToAction;
-}
-
-export interface AdPublishResult {
-    rowId: string;
-    adName: string;
-    success: boolean;
-    metaAdId?: string;
-    error?: string;
-    errorDetail?: string; // Human-readable explanation of what went wrong
-    warning?: string; // Published, but something needs a look (e.g. Meta didn't keep every multi-media item)
-}
-
-// Progress tracking for publish flow
-export interface PublishProgress {
-    currentStep: 'campaign' | 'adSet' | 'assets' | 'ads' | 'complete' | 'stopped';
-    campaignStatus: 'pending' | 'in-progress' | 'done' | 'error';
-    adSetStatus: 'pending' | 'in-progress' | 'done' | 'error';
-    adsTotal: number;
-    adsCompleted: number;
-    adsInFlight?: number;   // ads currently publishing concurrently
-    currentAdName?: string;
-}
 
 interface PublishWizardProps {
     isOpen: boolean;
@@ -194,67 +81,6 @@ const STEPS = [
     { id: 3, label: 'Creative Confirm' },
     { id: 4, label: 'Review & Publish' },
 ];
-
-const ALL_ENHANCEMENTS_ON: CreativeEnhancements = {
-    enhance_cta: true,
-    adapt_to_placement: true,
-    product_extensions: true,
-    video_auto_crop: true,
-    show_summary: true,
-    inline_comment: true,
-    image_brightness_and_contrast: true,
-    reveal_details_over_time: true,
-    site_extensions: true,
-    text_optimizations: true,
-    image_animation: true,
-    add_text_overlay: true,
-    image_templates: true,
-    image_touchups: true,
-};
-
-// Sensible ad-set optimization defaults per campaign objective, used when
-// creating a new ad set inside an existing campaign (where the objective is
-// fixed by the campaign).
-export function deriveAdSetDefaults(objective: string | undefined): {
-    optimizationGoal: OptimizationGoal;
-    conversionEvent: ConversionEvent;
-    needsPixel: boolean;
-} {
-    switch (objective) {
-        case 'OUTCOME_SALES':
-            return { optimizationGoal: 'OFFSITE_CONVERSIONS', conversionEvent: 'PURCHASE', needsPixel: true };
-        case 'OUTCOME_LEADS':
-            return { optimizationGoal: 'OFFSITE_CONVERSIONS', conversionEvent: 'LEAD', needsPixel: true };
-        case 'OUTCOME_TRAFFIC':
-            return { optimizationGoal: 'LANDING_PAGE_VIEWS', conversionEvent: 'PURCHASE', needsPixel: false };
-        case 'OUTCOME_ENGAGEMENT':
-            return { optimizationGoal: 'POST_ENGAGEMENT', conversionEvent: 'PURCHASE', needsPixel: false };
-        case 'OUTCOME_AWARENESS':
-            return { optimizationGoal: 'REACH', conversionEvent: 'PURCHASE', needsPixel: false };
-        default:
-            return { optimizationGoal: 'LINK_CLICKS', conversionEvent: 'PURCHASE', needsPixel: false };
-    }
-}
-
-function makeInitialSettings(campaignName: string, adSetName: string): WizardSettings {
-    return {
-        targetType: 'new',
-        campaignName,
-        campaignType: 'STANDARD',
-        adSetName,
-        adSetMode: 'existing',
-        objective: 'OUTCOME_SALES',
-        optimizationGoal: 'OFFSITE_CONVERSIONS',
-        dailyBudget: 10,
-        budgetLevel: 'campaign',
-        specialAdCategories: [],
-        conversionEvent: 'PURCHASE',
-        useIncrementalAttribution: true,
-        enhancements: { ...ALL_ENHANCEMENTS_ON },
-        adOverrides: {},
-        scheduledStartDate: undefined,
-    };
-}
 
 export function PublishWizard({
     isOpen,
@@ -476,72 +302,6 @@ export function PublishWizard({
             console.error('Drive reconnect failed:', err);
         }
     };
-    // Classify publish errors into human-readable explanations
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const classifyPublishError = (data: any): string => {
-        const msg = (data?.error || data?.details?.message || '').toLowerCase();
-        const code = data?.errorCode || data?.details?.code;
-        const subcode = data?.details?.error_subcode;
-
-        if (data?.code === 'TOKEN_STORE_UNAVAILABLE') {
-            return 'The server could not reach the Meta token store (503). Reconnecting will not help — try again in a moment.';
-        }
-        // Meta's request limits clear by waiting; retrying sooner keeps them full
-        if (isMetaRateLimit(code) || looksRateLimited(msg)) {
-            return RATE_LIMIT_ADVICE;
-        }
-        // Token expired (Meta codes 190 / 102 or requireMetaToken TOKEN_EXPIRED)
-        if (code === 190 || code === 102 || data?.code === 'TOKEN_EXPIRED' || (msg.includes('token') && msg.includes('expir'))) {
-            return 'Your Meta access token has expired. Close this dialog, reconnect Meta, and try again.';
-        }
-        // Video failed on Meta — retrying won't help (check before "processing")
-        if (msg.includes('failed processing')) {
-            return 'Meta could not process this video. Re-upload the file (or export it again) and publish this ad again.';
-        }
-        // Video not ready / no thumbnail yet
-        if (msg.includes('video') && (msg.includes('not ready') || msg.includes('processing') || msg.includes('thumbnail'))) {
-            return 'Meta is still processing this video, which can take several minutes for large files. Wait a few minutes and publish this ad again.';
-        }
-        // Dynamic Creative limit
-        if (subcode === 1885553 || msg.includes('dynamic creative')) {
-            return 'The target ad set has a Dynamic Creative restriction (1 ad per set). Try publishing to a different ad set or create a new campaign.';
-        }
-        // Permission errors
-        if (code === 10 || code === 200 || msg.includes('permission')) {
-            return 'Your Meta account may not have permission for this ad account. Check your permissions in Business Manager.';
-        }
-        // Invalid parameter
-        if (code === 100 && !subcode && !data?.details?.error_user_msg) {
-            return 'Meta rejected part of this ad. Check the image, text, URL and format.';
-        }
-        // Drive transfer failed
-        if (msg.includes('transfer') || msg.includes('drive')) {
-            return 'Copying the file from Drive to Meta failed. Reconnect Drive and publish again.';
-        }
-        // Meta's own explanation (error_user_title / error_user_msg) usually
-        // names the real cause; the top-level message is often just
-        // "Invalid parameter"
-        const userTitle = data?.details?.error_user_title;
-        const userMsg = data?.details?.error_user_msg;
-        if (userTitle || userMsg) {
-            return `Meta: ${[userTitle, userMsg].filter(Boolean).join(' — ')}`;
-        }
-        // Generic fallback
-        return `Meta returned an error: "${data?.error || 'Unknown error'}". Check the ad's content (URL, copy, image) and try again.`;
-    };
-    // The raw error line under the explanation: message plus code/subcode
-    // and fbtrace_id, so a screenshot is enough to find it in the logs
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const rawPublishError = (data: any): string => {
-        const d = data?.details;
-        const code = d?.code ?? data?.errorCode;
-        const codes = [
-            code && `code ${code}`,
-            d?.error_subcode && `subcode ${d.error_subcode}`,
-            d?.fbtrace_id && `trace ${d.fbtrace_id}`,
-        ].filter(Boolean).join(', ');
-        return `${data?.error || 'Failed to create ad'}${codes ? ` (${codes})` : ''}`;
-    };
 
     const handlePublish = async () => {
         const session = ++publishSessionRef.current;
@@ -729,11 +489,9 @@ export function PublishWizard({
 
             const urlParameters = globalSettings.urlParameters || '';
 
-            // Shared Drive rename coordination: first valid row to claim a file
-            // renames it, and other rows wait for that rename promise before
-            // starting transferOnce so Meta and Drive filenames stay aligned.
+            // Drive renames run AFTER Meta confirms an ad so failed publishes
+            // never leave Drive files renamed; shared files still rename once.
             const renameClaims = new Set<string>();
-            const renamePromises = new Map<string, Promise<void>>();
 
             // Each Drive file goes to Meta once per batch. Keep 504 timeouts
             // (transcode may still finish in Cloud Run) and rate-limit failures
@@ -755,9 +513,6 @@ export function PublishWizard({
                 const known = transfers.get(key);
                 if (known) return known;
                 const started: Promise<Transfer> = (async (): Promise<Transfer> => {
-                    // Wait for any in-flight Drive rename of this file so the upload name matches
-                    const pendingRename = renamePromises.get(driveFileId);
-                    if (pendingRename) await pendingRename;
                     const res = await authedFetch('/api/meta/upload/from-drive', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
@@ -869,16 +624,6 @@ export function PublishWizard({
                     const isSingle = isSingleAdType(ad.adType);
                     const assetsToUpload = publishedAssets(ad.adType, ad.assets);
 
-                    // Claim renames synchronously AFTER validating the row and computing
-                    // the assets that actually publish (never claim skipped/invalid assets).
-                    const myRenames = new Set<string>();
-                    for (const asset of assetsToUpload) {
-                        if (asset.driveFileId && !renameClaims.has(asset.driveFileId)) {
-                            renameClaims.add(asset.driveFileId);
-                            myRenames.add(asset.driveFileId);
-                        }
-                    }
-
                     const imageHashes: string[] = [];
                     const videoIds: string[] = [];
                     const orderedCards: Array<{ type: 'image' | 'video'; name?: string; hash?: string; videoId?: string; width?: number; height?: number; stack?: number }> = [];
@@ -897,6 +642,18 @@ export function PublishWizard({
                         );
                     }
 
+                    const plannedNames = assetsToUpload.map((asset, assetIndex) =>
+                        computeAssetFileName({
+                            adName,
+                            assetIndex,
+                            totalAssets: assetsToUpload.length,
+                            assetType: asset.type,
+                            originalName: asset.originalName,
+                            stackInfo: stackOf.get(assetIndex),
+                            singleTag: singleTags[assetIndex],
+                        })
+                    );
+
                     type Card = (typeof orderedCards)[number];
                     let transferError: string | undefined;
                     let transferErrorDetail: string | undefined;
@@ -909,46 +666,10 @@ export function PublishWizard({
                                     console.warn('Asset missing driveFileId or no Drive token:', asset.id);
                                     return null;
                                 }
-                                const stackInfo = stackOf.get(assetIndex);
-                                const suffix = assetsToUpload.length <= 1 ? ''
-                                    : stackInfo
-                                        ? `_${stackInfo.index + 1}${stackInfo.tag ? `_${stackInfo.tag}` : ''}`
-                                        : singleTags[assetIndex]
-                                            ? `_${singleTags[assetIndex]}`
-                                            : `_${assetIndex + 1}`;
-
-                                const extMatch = asset.originalName?.match(/\.([a-z0-9]{2,5})$/i);
-                                const ext = extMatch ? extMatch[1].toLowerCase() : asset.type === 'video' ? 'mp4' : 'jpg';
-                                const newFileName = `${adName}${suffix}.${ext}`;
-
-                                // Step 1: rename the Drive file (first row to claim it)
-                                if (myRenames.has(asset.driveFileId)) {
-                                    const fileId = asset.driveFileId;
-                                    const renamePromise = (async () => {
-                                        try {
-                                            const renameRes = await authedFetch('/api/drive/rename', {
-                                                method: 'POST',
-                                                headers: { 'Content-Type': 'application/json' },
-                                                body: JSON.stringify({
-                                                    googleAccessToken: driveAccessToken,
-                                                    fileId,
-                                                    newName: newFileName,
-                                                }),
-                                            });
-                                            if (!renameRes.ok) {
-                                                console.warn('File rename returned non-OK:', renameRes.status);
-                                            }
-                                        } catch (renameError) {
-                                            console.warn('File rename failed (continuing anyway):', renameError);
-                                        }
-                                    })();
-                                    renamePromises.set(fileId, renamePromise);
-                                    await renamePromise;
-                                }
-
-                                // Step 2: Drive → Meta, once per file for the whole batch
+                                const newFileName = plannedNames[assetIndex];
+                                // Transfer Drive → Meta, once per file for the whole batch
                                 const transferData = await transferOnce(asset.driveFileId, asset.type, newFileName);
-                                const stack = stackInfo?.index;
+                                const stack = stackOf.get(assetIndex)?.index;
                                 if (transferData.success && transferData.type === 'image' && transferData.hash) {
                                     return { type: 'image', name: asset.name, hash: transferData.hash, ...asset.dimensions, stack };
                                 }
@@ -1019,29 +740,23 @@ export function PublishWizard({
                         };
                     }
 
-                    // Respect `isCustomized`: a locally cleared slot stays blank, never falls back to masterItem.text
-                    const getSlotText = (slot: { isCustomized?: boolean; localText?: string; masterItem: { text: string } } | null): string | null => {
-                        if (!slot) return null;
-                        return slot.isCustomized ? (slot.localText ?? '') : slot.masterItem.text;
-                    };
-
                     const primaryTexts = (isCarousel
                         ? (ad.slots.primaryTexts || []).slice(0, 1)
                         : (ad.slots.primaryTexts || []))
-                        .map(getSlotText)
+                        .map(getPublishSlotText)
                         .filter((t): t is string => t !== null && t.trim() !== '');
 
                     // Carousel headlines pair by position — pad to orderedCards.length with ''
                     const rawCarouselHeadlines = (ad.slots.headlines || [])
                         .slice(0, orderedCards.length)
-                        .map(s => (getSlotText(s) || '').trim());
+                        .map(s => (getPublishSlotText(s) || '').trim());
                     while (isCarousel && rawCarouselHeadlines.length < orderedCards.length) {
                         rawCarouselHeadlines.push('');
                     }
                     const headlines = isCarousel
                         ? rawCarouselHeadlines
                         : (ad.slots.headlines || [])
-                            .map(getSlotText)
+                            .map(getPublishSlotText)
                             .filter((t): t is string => t !== null && t.trim() !== '');
 
                     if (isCarousel && !headlines.some(Boolean)) {
@@ -1123,6 +838,39 @@ export function PublishWizard({
                     }
 
                     if (publishData?.success) {
+                        // Rename Drive files only after Meta confirms the ad; each file renames at most once per batch.
+                        if (driveAccessToken) {
+                            const toRename: Array<{ fileId: string; newName: string }> = [];
+                            assetsToUpload.forEach((asset, idx) => {
+                                if (asset.driveFileId && !renameClaims.has(asset.driveFileId)) {
+                                    renameClaims.add(asset.driveFileId);
+                                    toRename.push({ fileId: asset.driveFileId, newName: plannedNames[idx] });
+                                }
+                            });
+                            if (toRename.length > 0) {
+                                await Promise.allSettled(
+                                    toRename.map(async ({ fileId, newName }) => {
+                                        try {
+                                            const renameRes = await authedFetch('/api/drive/rename', {
+                                                method: 'POST',
+                                                headers: { 'Content-Type': 'application/json' },
+                                                body: JSON.stringify({
+                                                    googleAccessToken: driveAccessToken,
+                                                    fileId,
+                                                    newName,
+                                                }),
+                                            });
+                                            if (!renameRes.ok) {
+                                                console.warn('File rename returned non-OK:', renameRes.status);
+                                            }
+                                        } catch (renameError) {
+                                            console.warn('File rename failed (continuing anyway):', renameError);
+                                        }
+                                    })
+                                );
+                            }
+                        }
+
                         const successResult: AdPublishResult = {
                             rowId: ad.id,
                             adName,

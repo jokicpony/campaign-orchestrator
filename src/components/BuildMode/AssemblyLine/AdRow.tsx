@@ -1,9 +1,8 @@
 'use client';
 
 import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react';
-import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { MoreVertical, Copy, Trash2, FileText, Image as ImageIcon, Film, Link, Plus, ChevronLeft, ChevronRight, AlertTriangle, X, MessageSquare, Send, Settings2, Play, CloudOff, Sparkles, Type } from 'lucide-react';
+import { MoreVertical, Copy, Trash2, FileText, Link, AlertTriangle, X, MessageSquare, Send, Settings2, Sparkles, Type } from 'lucide-react';
 import { ReadyBadge } from '@/components/ReadyBadge';
 import { rowIssues, type RowIssueField } from '@/lib/rowIssues';
 import { AdRow as AdRowType, CopyItem, SlotItem, Asset, AdType, AdComment, GlobalPromptSettings, mergeAdTypes, normalizeHeadlineSlots, CTA_OPTIONS, CallToAction } from '@/types';
@@ -17,52 +16,9 @@ import { SingleSizes } from '@/components/SingleSizes';
 import { useAuth } from '@/components/AuthContext';
 import { CarouselPairingHint } from '@/components/CarouselPairingHint';
 import { FocusCreative } from './FocusCreative';
-import { buildStacks, shapeLabel } from '@/lib/meta/multiMedia';
-
-// Portal-based tooltip that escapes overflow:hidden containers
-function PortalTooltip({ text, children }: { text: string; children: React.ReactNode }) {
-    const triggerRef = useRef<HTMLDivElement>(null);
-    const [hovered, setHovered] = useState(false);
-    const [pos, setPos] = useState({ top: 0, left: 0 });
-
-    useEffect(() => {
-        if (hovered && triggerRef.current) {
-            const rect = triggerRef.current.getBoundingClientRect();
-            setPos({
-                top: rect.top - 8,
-                left: rect.left + rect.width / 2,
-            });
-        }
-    }, [hovered]);
-
-    return (
-        <>
-            <div
-                ref={triggerRef}
-                onMouseEnter={() => setHovered(true)}
-                onMouseLeave={() => setHovered(false)}
-                className="absolute bottom-1 right-1 z-[3]"
-            >
-                {children}
-            </div>
-            {hovered && createPortal(
-                <div
-                    style={{
-                        position: 'fixed',
-                        top: pos.top,
-                        left: pos.left,
-                        transform: 'translate(-50%, -100%)',
-                        zIndex: 9999,
-                    }}
-                    className="px-2 py-1 rounded bg-black/90 text-white text-[10px] whitespace-nowrap pointer-events-none"
-                >
-                    {text}
-                </div>,
-                document.body
-            )}
-        </>
-    );
-}
+import { AdNamingDrawer } from './AdNamingDrawer';
+import { AdRowCompactAsset } from './AdRowCompactAsset';
+import { buildStacks } from '@/lib/meta/multiMedia';
 
 // Copy someone typed straight into an empty slot
 function typedCopy(text: string, type: 'headline' | 'primary_text'): CopyItem {
@@ -450,9 +406,6 @@ export function AdRow({
         setIsPlayingVideo(false);
     };
 
-    const displayedAsset = row.assets[displayedAssetIndex] || row.assets[0];
-    const hasAssets = row.assets.length > 0;
-    const hasMultipleAssets = row.assets.length > 1;
     const showApplyToAll = totalRows > 1;
 
     // Focus: Primary text and Headlines each sit in a panel with a header band
@@ -763,149 +716,16 @@ export function AdRow({
                 )}
             </AnimatePresence>
 
-            {/* Naming Settings Panel - with actual template data */}
-            <AnimatePresence>
-                {showNamingSettings && (
-                    <motion.div
-                        initial={{ opacity: 0, height: 0 }}
-                        animate={{ opacity: 1, height: 'auto' }}
-                        exit={{ opacity: 0, height: 0 }}
-                        className="mb-4 p-3 rounded-lg bg-background-tertiary border border-border"
-                    >
-                        {/* Show templates from global settings */}
-                        {(() => {
-                            const templates = globalSettings?.namingTemplates || [];
-                            const defaultTemplateId = globalSettings?.defaultNamingTemplateId;
-                            const hasTemplates = templates.length > 0;
-
-                            if (!hasTemplates) {
-                                return (
-                                    <div className="flex items-center justify-between">
-                                        <p className="text-xs text-foreground-muted">
-                                            No templates. <span className="text-accent-primary">Settings → Naming</span> to configure.
-                                        </p>
-                                        <button
-                                            onClick={() => setShowNamingSettings(false)}
-                                            className="p-1 rounded hover:bg-background text-foreground-muted"
-                                        >
-                                            <X className="w-3 h-3" />
-                                        </button>
-                                    </div>
-                                );
-                            }
-
-                            const activeTemplate = templates.find(t => t.id === row.namingValues?.templateId)
-                                || templates.find(t => t.id === defaultTemplateId)
-                                || templates[0];
-
-                            return (
-                                <div className="space-y-2">
-                                    <div className="flex items-center gap-2">
-                                        <span className="text-xs text-foreground-subtle whitespace-nowrap">Template:</span>
-                                        <select
-                                            value={activeTemplate?.id || ''}
-                                            onChange={(e) => {
-                                                const newTemplateId = e.target.value;
-                                                onUpdate({
-                                                    namingValues: {
-                                                        templateId: newTemplateId,
-                                                        values: row.namingValues?.values || {}
-                                                    }
-                                                });
-                                            }}
-                                            className="flex-1 px-2 py-1 text-xs rounded bg-background border border-border focus:border-accent-primary focus:outline-none"
-                                        >
-                                            {templates.map(t => (
-                                                <option key={t.id} value={t.id}>{t.name}</option>
-                                            ))}
-                                        </select>
-                                        <button
-                                            onClick={() => setShowNamingSettings(false)}
-                                            className="p-1 rounded hover:bg-background text-foreground-muted"
-                                        >
-                                            <X className="w-3 h-3" />
-                                        </button>
-                                    </div>
-
-                                    {/* Compact inline token fields */}
-                                    {activeTemplate && (
-                                        <div className="flex flex-wrap items-center gap-2">
-                                            {activeTemplate.tokens.map((token, idx) => (
-                                                <React.Fragment key={token.id}>
-                                                    {idx > 0 && (
-                                                        <span className="text-foreground-subtle text-xs">{activeTemplate.separator}</span>
-                                                    )}
-                                                    <div className="flex items-center gap-1">
-                                                        <span className="text-[10px] text-foreground-subtle">{token.label}:</span>
-                                                        {token.type === 'dropdown' && token.options ? (
-                                                            <select
-                                                                value={row.namingValues?.values?.[token.key] || ''}
-                                                                onChange={(e) => {
-                                                                    const newValues = {
-                                                                        templateId: activeTemplate.id,
-                                                                        values: {
-                                                                            ...row.namingValues?.values,
-                                                                            [token.key]: e.target.value
-                                                                        }
-                                                                    };
-                                                                    onUpdate({ namingValues: newValues });
-                                                                }}
-                                                                className="px-1.5 py-0.5 text-xs rounded bg-background border border-border focus:border-accent-primary focus:outline-none min-w-[80px]"
-                                                            >
-                                                                <option value="">—</option>
-                                                                {token.options.map(opt => (
-                                                                    <option key={opt} value={opt}>{opt}</option>
-                                                                ))}
-                                                            </select>
-                                                        ) : token.type === 'auto' ? (
-                                                            <span className="px-1.5 py-0.5 text-xs rounded bg-background/50 border border-border/50 text-foreground-muted">
-                                                                {token.autoSource === 'angleName'
-                                                                    ? (row.angleName || '—')
-                                                                    : (adTypesConfig.find(t => t.id === row.adType)?.namingAlias || row.adType || '—')}
-                                                            </span>
-                                                        ) : (
-                                                            <input
-                                                                type="text"
-                                                                value={row.namingValues?.values?.[token.key] || ''}
-                                                                onChange={(e) => {
-                                                                    const newValues = {
-                                                                        templateId: activeTemplate.id,
-                                                                        values: {
-                                                                            ...row.namingValues?.values,
-                                                                            [token.key]: e.target.value
-                                                                        }
-                                                                    };
-                                                                    onUpdate({ namingValues: newValues });
-                                                                }}
-                                                                placeholder="..."
-                                                                className="px-1.5 py-0.5 text-xs rounded bg-background border border-border focus:border-accent-primary focus:outline-none w-20"
-                                                            />
-                                                        )}
-                                                    </div>
-                                                </React.Fragment>
-                                            ))}
-                                        </div>
-                                    )}
-
-                                    {/* Generated name preview + autosave status */}
-                                    <div className="flex items-center gap-2 pt-1 border-t border-border/50">
-                                        <span className="text-[10px] text-foreground-subtle">Ad Name:</span>
-                                        <code className="flex-1 px-2 py-1 text-xs font-mono rounded bg-background border border-accent-primary/30 text-foreground truncate">
-                                            {computedGeneratedName || '(fill tokens above)'}
-                                        </code>
-                                        {computedGeneratedName && computedGeneratedName !== row.generatedAdName && (
-                                            <span className="text-[10px] text-foreground-muted animate-pulse">Saving...</span>
-                                        )}
-                                        {computedGeneratedName && computedGeneratedName === row.generatedAdName && (
-                                            <span className="text-[10px] text-green-400">✓ Saved</span>
-                                        )}
-                                    </div>
-                                </div>
-                            );
-                        })()}
-                    </motion.div>
-                )}
-            </AnimatePresence>
+            {/* Naming Settings Panel */}
+            <AdNamingDrawer
+                isOpen={showNamingSettings}
+                onClose={() => setShowNamingSettings(false)}
+                row={row}
+                globalSettings={globalSettings}
+                adTypesConfig={adTypesConfig}
+                computedGeneratedName={computedGeneratedName}
+                onUpdate={onUpdate}
+            />
 
             {/* Narrow rows (split-screen Palette): the URL column moves under the copy */}
             <div className={focus ? 'grid grid-cols-[auto_minmax(0,1fr)] gap-5 items-start' : 'flex flex-wrap @3xl:flex-nowrap gap-4'}>
@@ -920,154 +740,17 @@ export function AdRow({
                             onEdit={() => setShowAssetPicker(true)}
                             onClear={clearAssets}
                         />
-                    ) : hasAssets ? (
-                        <div className="flex flex-col items-center gap-1">
-                            {/* Asset card — taller vertical layout */}
-                            <div
-                                className="relative"
-                            >
-                                {/* Stacking visual for multiple assets */}
-                                {hasMultipleAssets && (
-                                    <>
-                                        <div className="absolute top-1 left-1 w-28 h-44 rounded-lg bg-background-tertiary/60 border border-border/40" />
-                                        <div className="absolute top-0.5 left-0.5 w-28 h-44 rounded-lg bg-background-tertiary/80 border border-border/60" />
-                                    </>
-                                )}
-                                <div className="relative w-28 h-44 rounded-lg overflow-hidden bg-background-tertiary border border-border flex flex-col">
-                                    {/* Image/Video area — takes most of the height */}
-                                    <div className="relative flex-1 overflow-hidden group">
-                                        {isPlayingVideo && displayedAsset.type === 'video' && displayedAsset.driveFileId && driveAccessToken ? (
-                                            /* Inline video player */
-                                            <>
-                                                <video
-                                                    src={`/api/video-proxy?fileId=${displayedAsset.driveFileId}`}
-                                                    autoPlay
-                                                    muted
-                                                    playsInline
-                                                    loop
-                                                    className="w-full h-full object-cover"
-                                                />
-                                                <button
-                                                    onClick={(e) => { e.stopPropagation(); setIsPlayingVideo(false); }}
-                                                    className="absolute top-1 right-1 p-0.5 rounded-full bg-black/70 hover:bg-black/90 text-white transition-colors z-10"
-                                                    title="Stop preview"
-                                                >
-                                                    <X className="w-3 h-3" />
-                                                </button>
-                                            </>
-                                        ) : (displayedAsset.permanentThumbnailUrl || displayedAsset.cachedThumbnail || displayedAsset.thumbnailUrl) ? (
-                                            <>
-                                                <img
-                                                    src={displayedAsset.permanentThumbnailUrl || displayedAsset.cachedThumbnail || displayedAsset.thumbnailUrl}
-                                                    alt={displayedAsset.name}
-                                                    className="w-full h-full object-cover"
-                                                />
-                                                {/* Play button overlay for videos — only covers image area */}
-                                                {displayedAsset.type === 'video' && displayedAsset.driveFileId && driveAccessToken && (
-                                                    <button
-                                                        onClick={(e) => { e.stopPropagation(); setIsPlayingVideo(true); }}
-                                                        className="absolute inset-0 flex items-center justify-center bg-black/20 opacity-0 group-hover:opacity-100 transition-opacity"
-                                                        title="Preview video"
-                                                    >
-                                                        <div className="w-8 h-8 rounded-full bg-white/90 flex items-center justify-center shadow-lg">
-                                                            <Play className="w-4 h-4 text-black ml-0.5" />
-                                                        </div>
-                                                    </button>
-                                                )}
-
-                                            </>
-                                        ) : displayedAsset.type === 'video' ? (
-                                            <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-purple-500/20 to-pink-500/20">
-                                                <Film className="w-8 h-8 text-foreground-muted" />
-                                            </div>
-                                        ) : (
-                                            <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-blue-500/20 to-cyan-500/20">
-                                                <ImageIcon className="w-8 h-8 text-foreground-muted" />
-                                            </div>
-                                        )}
-                                        {/* Duration badge for videos */}
-                                        {displayedAsset.type === 'video' && displayedAsset.duration && !isPlayingVideo && (
-                                            <span className="absolute top-1 right-1 px-1 py-0.5 text-[9px] font-medium rounded bg-black/70 text-white z-[3]">
-                                                {Math.floor(displayedAsset.duration / 60)}:{String(Math.floor(displayedAsset.duration % 60)).padStart(2, '0')}
-                                            </span>
-                                        )}
-                                        {/* Type + Orientation badges */}
-                                        <div className="absolute bottom-1 left-1 flex gap-1">
-                                            <span className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-black/60 text-white uppercase">
-                                                {displayedAsset.type === 'video' ? 'VID' : 'IMG'}
-                                            </span>
-                                            {displayedAsset.dimensions && (
-                                                <span className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-black/60 text-white">
-                                                    {shapeLabel(displayedAsset.dimensions)}
-                                                </span>
-                                            )}
-                                        </div>
-                                        {/* Amber nudge for videos when Drive is NOT connected */}
-                                        {displayedAsset.type === 'video' && displayedAsset.driveFileId && !driveAccessToken && (
-                                            <PortalTooltip text="Connect Drive to preview">
-                                                <div className="p-1 rounded bg-amber-500/90 text-white cursor-default">
-                                                    <CloudOff className="w-3 h-3" />
-                                                </div>
-                                            </PortalTooltip>
-                                        )}
-                                    </div>
-                                    {/* Bottom control bar — separated from image area */}
-                                    <div className="flex items-center justify-center gap-1 py-1 px-1 bg-background-secondary border-t border-border shrink-0">
-                                        <button
-                                            onClick={() => setShowAssetPicker(true)}
-                                            className="flex-1 px-1.5 py-0.5 rounded text-[10px] font-medium text-foreground-muted hover:text-foreground hover:bg-white/10 transition-colors"
-                                            title="Edit assets"
-                                        >
-                                            Edit
-                                        </button>
-                                        <div className="w-px h-3 bg-border" />
-                                        <button
-                                            onClick={clearAssets}
-                                            className="flex-1 px-1.5 py-0.5 rounded text-[10px] font-medium text-red-400/70 hover:text-red-400 hover:bg-red-500/10 transition-colors"
-                                            title="Clear assets"
-                                        >
-                                            Clear
-                                        </button>
-                                    </div>
-                                </div>
-                                {/* Position indicator for multiple assets */}
-                                {hasMultipleAssets && (
-                                    <span className="absolute -top-2 -right-2 px-1.5 py-0.5 rounded-full bg-accent-primary text-[10px] font-bold">
-                                        {displayedAssetIndex + 1}/{row.assets.length}
-                                    </span>
-                                )}
-                            </div>
-                            {/* Cycle controls below the card */}
-                            {hasMultipleAssets && (
-                                <div className="flex items-center gap-2">
-                                    <button
-                                        onClick={() => setDisplayedAssetIndex((prev) => (prev - 1 + row.assets.length) % row.assets.length)}
-                                        className="p-1 rounded hover:bg-white/10 transition-colors"
-                                        title="Previous asset"
-                                    >
-                                        <ChevronLeft className="w-4 h-4 text-foreground-muted" />
-                                    </button>
-                                    <span className="text-xs text-foreground-muted">
-                                        {displayedAssetIndex + 1} / {row.assets.length}
-                                    </span>
-                                    <button
-                                        onClick={() => setDisplayedAssetIndex((prev) => (prev + 1) % row.assets.length)}
-                                        className="p-1 rounded hover:bg-white/10 transition-colors"
-                                        title="Next asset"
-                                    >
-                                        <ChevronRight className="w-4 h-4 text-foreground-muted" />
-                                    </button>
-                                </div>
-                            )}
-                        </div>
                     ) : (
-                        <button
-                            onClick={() => setShowAssetPicker(true)}
-                            className="w-28 h-44 rounded-lg border-2 border-dashed border-border flex flex-col items-center justify-center cursor-pointer hover:border-accent-drive hover:bg-accent-drive/5 transition-colors gap-1"
-                        >
-                            <Plus className="w-6 h-6 text-foreground-subtle" />
-                            <span className="text-xs text-foreground-subtle">Add Asset</span>
-                        </button>
+                        <AdRowCompactAsset
+                            assets={row.assets}
+                            displayedAssetIndex={displayedAssetIndex}
+                            isPlayingVideo={isPlayingVideo}
+                            driveAccessToken={driveAccessToken}
+                            onSelectIndex={(i) => { setDisplayedAssetIndex(i); setIsPlayingVideo(false); }}
+                            onSetPlayingVideo={setIsPlayingVideo}
+                            onEdit={() => setShowAssetPicker(true)}
+                            onClear={clearAssets}
+                        />
                     )}
 
                     {/* Asset Picker Popover */}

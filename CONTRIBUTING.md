@@ -21,12 +21,13 @@ time before — worth a skim whoever (or whatever) is writing the code.
 
 ## Before you open a PR
 
-There's no CI; please run these locally:
+GitHub Actions CI runs lint, typecheck, offline tests, and the Cloud Function
+build automatically on PRs. Please also run these locally before opening a PR:
 
 ```bash
 npm run lint
 npx tsc --noEmit
-npm test          # 7 offline suites: multi-media, copywriter, top performers, ids, palette, retention, ready check
+npm test          # 9 offline suites: multi-media, ad creatives, security primitives, copywriter, top performers, ids, palette, retention, ready check
 npm run build
 ```
 

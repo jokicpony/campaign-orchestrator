@@ -19,7 +19,9 @@ server-side. Each deployment is one team's own instance (see docs/SETUP.md).
 ## Working on this project
 
 - **Before committing:** `npm run lint`, `npx tsc --noEmit`, `npm test` and
-  `npm run build` (there's no CI). One concern per pull request.
+  `npm run build`. GitHub Actions CI (`.github/workflows/ci.yml`) runs lint,
+  typecheck, all 9 offline test suites, and the Cloud Function build on push
+  and PRs. One concern per pull request.
 - **Meta calls require production or ADC.** Workload Identity only works on
   the production deployment, so Meta calls (503) fail on previews, and locally
   unless your ADC can read Firestore (with `GCP_PROJECT_ID` set). The
@@ -178,9 +180,10 @@ Things that aren't obvious from the code but cost time when forgotten.
 - **Asset order is meaning**: the first asset leads the ad; carousel card N
   pairs with headline N (blank slots stay `''`, never compacted). The picker
   keeps click order — don't sort `row.assets`.
-- **Drive renames happen before Meta confirms.** The extension comes from the
-  real Drive name (`originalName`). When several rows in a batch share a file,
-  only the first row to start renames it (`renameClaims`).
+- **Drive renames happen after Meta confirms the ad.** Failed publishes never
+  rename Drive files. The extension comes from the real Drive name
+  (`originalName`). When several rows in a batch share a file, only the first
+  confirmed row renames it (`renameClaims`).
 - **Multi-media stacks are recomputed from names and pixel sizes**
   (`buildStacks`), never stored. The rename (`AdName_1_1x1`) is designed to read
   back into the same stacks. Drive dimensions ignore EXIF rotation.

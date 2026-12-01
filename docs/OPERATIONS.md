@@ -175,8 +175,6 @@ the Campaign Context notes instead. Google Drive/Docs links must be shared as
 
 ### Known issues
 
-- Drive files are renamed before Meta confirms the ad, so a failed publish can
-  leave files renamed.
 - No campaign-level undo.
 - **Permanent delete has no undo:** anyone can permanently delete an archived
   campaign (Settings → Archived), and the app doesn't back up Firestore. Turn

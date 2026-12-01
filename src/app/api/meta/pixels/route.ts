@@ -7,9 +7,15 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/server/verifyAuth';
 import { isMetaId } from '@/lib/server/ids';
 import { requireMetaToken } from '@/lib/server/metaAuth';
+import { metaErrorResponse, metaGraphRequest } from '@/lib/server/metaGraph';
 import { logger, serializeError } from '@/lib/logger';
 
-import { GRAPH_API_BASE } from '@/lib/meta/constants';
+interface PixelData {
+    id: string;
+    name: string;
+    is_unavailable?: boolean;
+    last_fired_time?: string;
+}
 
 export async function POST(request: NextRequest) {
     const authed = await requireAuth(request);
@@ -24,10 +30,7 @@ export async function POST(request: NextRequest) {
 
         if (!isMetaId(adAccountId)) {
             logger.error('pixels', 'Missing or invalid ad account ID in request');
-            return NextResponse.json(
-                { error: 'Missing or invalid ad account ID' },
-                { status: 400 }
-            );
+            return NextResponse.json({ error: 'Missing or invalid ad account ID' }, { status: 400 });
         }
 
         logger.info('pixels', 'Fetching pixels', {
@@ -35,18 +38,15 @@ export async function POST(request: NextRequest) {
             hasActPrefix: adAccountId.startsWith('act_'),
         });
 
-        // Fetch pixels from Meta
-        const url = `${GRAPH_API_BASE}/${adAccountId}/adspixels?fields=id,name,is_unavailable,last_fired_time`;
-        const response = await fetch(url, {
-            headers: { Authorization: `Bearer ${accessToken}` },
-            signal: AbortSignal.timeout(20_000),
-        });
+        const { ok, status, data: result } = await metaGraphRequest<{ data?: PixelData[] }>(
+            `/${adAccountId}/adspixels?fields=id,name,is_unavailable,last_fired_time`,
+            accessToken,
+            { timeoutMs: 20_000 }
+        );
 
-        const result = await response.json().catch(() => ({}));
-
-        if (!response.ok || result.error) {
+        if (!ok) {
             logger.error('pixels', 'Meta API rejected pixel request', {
-                httpStatus: response.status,
+                httpStatus: status,
                 errorMessage: result.error?.message,
                 errorType: result.error?.type,
                 errorCode: result.error?.code,
@@ -54,32 +54,13 @@ export async function POST(request: NextRequest) {
                 fbtraceId: result.error?.fbtrace_id,
                 adAccountId,
             });
-            if (result.error?.code === 190 || result.error?.code === 102) {
-                return NextResponse.json(
-                    { error: 'Meta access token expired', code: 'TOKEN_EXPIRED' },
-                    { status: 401 }
-                );
-            }
-            return NextResponse.json(
-                {
-                    error: result.error?.message || `Failed to fetch pixels (${response.status})`,
-                    errorCode: result.error?.code,
-                    errorSubcode: result.error?.error_subcode,
-                    errorType: result.error?.type,
-                    fbtraceId: result.error?.fbtrace_id,
-                },
-                { status: 400 }
-            );
+            return metaErrorResponse(result, status, `Failed to fetch pixels (${status})`, {
+                defaultStatus: 400,
+                includeFullResponse: false,
+            });
         }
 
-        // Filter out unavailable pixels and format response
-        interface PixelData {
-            id: string;
-            name: string;
-            is_unavailable?: boolean;
-            last_fired_time?: string;
-        }
-        const pixels = ((result.data || []) as PixelData[])
+        const pixels = (result.data || [])
             .filter((p) => !p.is_unavailable)
             .map((p) => ({
                 id: p.id,
@@ -96,9 +77,6 @@ export async function POST(request: NextRequest) {
         });
     } catch (error) {
         logger.error('pixels', 'Fetch error', { error: serializeError(error) });
-        return NextResponse.json(
-            { error: 'Failed to fetch pixels' },
-            { status: 500 }
-        );
+        return NextResponse.json({ error: 'Failed to fetch pixels' }, { status: 500 });
     }
 }

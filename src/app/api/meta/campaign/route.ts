@@ -7,9 +7,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/server/verifyAuth';
 import { isMetaId } from '@/lib/server/ids';
 import { requireMetaToken } from '@/lib/server/metaAuth';
+import { metaErrorResponse, metaGraphRequest } from '@/lib/server/metaGraph';
 import { logger, serializeError, serializeMetaError } from '@/lib/logger';
-
-import { GRAPH_API_BASE } from '@/lib/meta/constants';
 import { DEFAULT_TARGET_COUNTRIES } from '@/lib/config/deployment';
 
 export async function POST(request: NextRequest) {
@@ -34,21 +33,12 @@ export async function POST(request: NextRequest) {
             dailyBudget, // In dollars, required when budgetLevel === 'campaign'
         } = body;
 
-        // Validate required fields
         if (!isMetaId(adAccountId)) {
-            return NextResponse.json(
-                { error: 'A valid adAccountId is required' },
-                { status: 400 }
-            );
+            return NextResponse.json({ error: 'A valid adAccountId is required' }, { status: 400 });
         }
-
         if (typeof name !== 'string' || !name.trim()) {
-            return NextResponse.json(
-                { error: 'Campaign name is required' },
-                { status: 400 }
-            );
+            return NextResponse.json({ error: 'Campaign name is required' }, { status: 400 });
         }
-
         if (budgetLevel === 'campaign') {
             const budgetNum = Number(dailyBudget);
             if (!Number.isFinite(budgetNum) || budgetNum <= 0) {
@@ -65,8 +55,7 @@ export async function POST(request: NextRequest) {
 
         logger.info('campaign', 'Creating campaign', { name, objective, campaignType, budgetLevel, dailyBudget, adAccountId });
 
-        // ASC note: we intentionally do NOT set `smart_promotion_type`.
-        // See docs/META_API.md.
+        // ASC note: we intentionally do NOT set `smart_promotion_type`. See docs/META_API.md.
         const campaignPayload: Record<string, string> = {
             name: name.trim(),
             objective: campaignType === 'ASC' ? 'OUTCOME_SALES' : String(objective),
@@ -89,50 +78,22 @@ export async function POST(request: NextRequest) {
             campaignPayload.special_ad_categories = JSON.stringify([]);
         }
 
-        const params = new URLSearchParams(campaignPayload);
-        const requestUrl = `${GRAPH_API_BASE}/${adAccountId}/campaigns`;
-        logger.debug('campaign', 'API request', { url: requestUrl, payload: campaignPayload });
+        logger.debug('campaign', 'API request', { path: `/${adAccountId}/campaigns`, payload: campaignPayload });
 
-        const response = await fetch(
-            requestUrl,
-            {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/x-www-form-urlencoded',
-                    Authorization: `Bearer ${accessToken}`,
-                },
-                body: params.toString(),
-                signal: AbortSignal.timeout(30_000),
-            }
+        const { ok, status, data: result } = await metaGraphRequest<{ id?: string }>(
+            `/${adAccountId}/campaigns`,
+            accessToken,
+            { form: campaignPayload, timeoutMs: 30_000 }
         );
+        logger.debug('campaign', 'API response', { status, result });
 
-        const result = await response.json().catch(() => ({}));
-        logger.debug('campaign', 'API response', { status: response.status, result });
-
-        if (!response.ok || result.error) {
+        if (!ok) {
             logger.error('campaign', 'Creation failed', {
-                status: response.status,
+                status,
                 metaError: serializeMetaError(result),
                 payload: campaignPayload,
             });
-
-            if (result.error?.code === 190 || result.error?.code === 102) {
-                return NextResponse.json(
-                    { error: 'Meta access token expired', code: 'TOKEN_EXPIRED' },
-                    { status: 401 }
-                );
-            }
-
-            return NextResponse.json(
-                {
-                    error: result.error?.message || `Failed to create campaign (${response.status})`,
-                    errorType: result.error?.type,
-                    errorCode: result.error?.code,
-                    details: result.error,
-                    fullResponse: result,
-                },
-                { status: 400 }
-            );
+            return metaErrorResponse(result, status, `Failed to create campaign (${status})`, { defaultStatus: 400 });
         }
 
         logger.info('campaign', 'Created successfully', { campaignId: result.id, name });
@@ -142,12 +103,8 @@ export async function POST(request: NextRequest) {
             campaignId: result.id,
             name: name.trim(),
         });
-
     } catch (error) {
         logger.error('campaign', 'Creation error', { error: serializeError(error) });
-        return NextResponse.json(
-            { error: 'Failed to create campaign' },
-            { status: 500 }
-        );
+        return NextResponse.json({ error: 'Failed to create campaign' }, { status: 500 });
     }
 }

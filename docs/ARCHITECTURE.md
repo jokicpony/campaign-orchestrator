@@ -283,17 +283,18 @@ four steps, then a results screen.
    - publishes ads **three at a time** (`PUBLISH_CONCURRENCY`), and up to four
      assets per ad (`ASSET_CONCURRENCY`), with **one upload and one video-ready
      wait per Drive file per batch** (`transferOnce`, `readyOnce`). Per asset:
-     1. **rename** the Drive file to the ad name (`AdName.jpg`, `AdName_1.jpg`,
-        `AdName_1_1x1.jpg`, or `AdName_9x16.jpg`); happens before Meta confirms,
-        only the first row sharing a file renames it (`renameClaims`);
-     2. **transfer** Drive → Meta (`/api/meta/upload/from-drive`): images to
+     1. **transfer** Drive → Meta (`/api/meta/upload/from-drive`): images to
         `/adimages`, videos ≤ 50 MB to `/advideos`, videos > 50 MB via the
         optional transcode Cloud Function;
-     3. **wait for video processing** once per video (`/api/meta/video-ready`,
+     2. **wait for video processing** once per video (`/api/meta/video-ready`,
         up to 4 min × 3 attempts ≈ 12 min), then **create the ad**
         (`/api/meta/publish/ad`) PAUSED with `instagram_user_id` from the
         selected Page. Multi-media and multi-size single ads are read back and
-        compared; shortfalls surface as **"Published — check"** warnings.
+        compared; shortfalls surface as **"Published — check"** warnings;
+     3. **rename** the Drive file to the ad name (`AdName.jpg`, `AdName_1.jpg`,
+        `AdName_1_1x1.jpg`, or `AdName_9x16.jpg`) *after* Meta confirms the ad,
+        so failed publishes never leave Drive files renamed; only the first
+        confirmed row sharing a file renames it (`renameClaims`).
    - Hitting a Meta rate limit (codes 4, 17, 32, 613, 80000–80014) halts new
      ads immediately and marks remaining ads "Not started". Stop finishes ads
      in flight.

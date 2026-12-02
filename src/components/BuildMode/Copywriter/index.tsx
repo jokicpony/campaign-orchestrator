@@ -2,7 +2,7 @@
 
 import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-    BookOpen, Check, ChevronDown, ChevronRight, Code2, Layers, Loader2,
+    BookOpen, Check, ChevronDown, ChevronRight, Code2, Layers, Link2, Loader2,
     Plus, Settings2, Sparkles, Square, Wand2, X,
 } from 'lucide-react';
 import type { AdRow, AdType, AdTypeConfig, CampaignBrief, CopyItem, GlobalPromptSettings } from '@/types';
@@ -577,10 +577,45 @@ export const CopywriterPanel = forwardRef<CopywriterHandle, CopywriterPanelProps
 
     return (
         <div className="@container flex-1 min-h-0 flex flex-col">
-            {/* Live Context Ribbon: Settings + Campaign Context at a glance */}
+            {/* Live Context Ribbon: Campaign Context + Settings at a glance */}
             <div className="shrink-0 px-3 py-2 border-b border-border bg-background-secondary/80">
-                <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center flex-wrap gap-1.5 min-w-0 text-[11px]">
+                <div className="flex items-center justify-between flex-wrap gap-1.5 text-[11px]">
+                    <button
+                        onClick={() => setContextOpen(o => !o)}
+                        aria-expanded={contextOpen}
+                        title="Add product links and campaign notes that the copywriter reads for every ad"
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border font-medium transition-colors ${contextOpen
+                            ? 'border-purple-300 bg-purple-500/30 text-white'
+                            : 'border-purple-400/50 bg-purple-500/15 text-purple-100 hover:bg-purple-500/25'}`}
+                    >
+                        <Link2 className="w-3.5 h-3.5 shrink-0 text-purple-300" />
+                        <span>
+                            {links.length === 0 && !notes.trim() ? (
+                                'Add campaign context'
+                            ) : (
+                                <>
+                                    Campaign context
+                                    {links.length > 0 ? ` · ${readyLinks}/${links.length} link${links.length === 1 ? '' : 's'}` : ''}
+                                    {notes.trim() ? ' · Notes ✓' : ''}
+                                </>
+                            )}
+                        </span>
+                        {links.length > readyLinks && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-amber-400" title="A link isn't read yet" />
+                        )}
+                        <ChevronDown className={`w-3.5 h-3.5 transition-transform ${contextOpen ? 'rotate-180' : ''}`} />
+                    </button>
+
+                    <div className="flex items-center flex-wrap gap-1.5">
+                        {topCopy.length > 0 && (
+                            <span
+                                className="inline-flex items-center px-2 py-0.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                                title="Imported Meta top performers are sent as context for every write"
+                            >
+                                {topCopy.length} winners
+                            </span>
+                        )}
+
                         <button
                             onClick={onOpenSettings}
                             disabled={!onOpenSettings}
@@ -596,35 +631,6 @@ export const CopywriterPanel = forwardRef<CopywriterHandle, CopywriterPanelProps
                                 {killCount > 0 ? ` · Kill (${killCount})` : ''}
                             </span>
                         </button>
-
-                        <button
-                            onClick={() => setContextOpen(o => !o)}
-                            aria-expanded={contextOpen}
-                            title="Campaign links and notes read for every ad in this campaign"
-                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border transition-colors ${contextOpen
-                                ? 'border-purple-400 bg-purple-500/20 text-purple-100'
-                                : (readyLinks > 0 || notes.trim())
-                                    ? 'border-purple-500/35 bg-purple-500/10 text-purple-200 hover:bg-purple-500/20'
-                                    : 'border-dashed border-border text-foreground-subtle hover:text-foreground'}`}
-                        >
-                            <span>
-                                Links {links.length > 0 ? `${readyLinks}/${links.length}` : '0'}
-                                {notes.trim() ? ' · Notes ✓' : ''}
-                            </span>
-                            {links.length > readyLinks && (
-                                <span className="w-1.5 h-1.5 rounded-full bg-amber-400" title="A link isn't read yet" />
-                            )}
-                            <ChevronDown className={`w-3 h-3 transition-transform ${contextOpen ? 'rotate-180' : ''}`} />
-                        </button>
-
-                        {topCopy.length > 0 && (
-                            <span
-                                className="inline-flex items-center px-2 py-0.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-                                title="Imported Meta top performers are sent as context for every write"
-                            >
-                                {topCopy.length} winners
-                            </span>
-                        )}
                     </div>
                 </div>
             </div>

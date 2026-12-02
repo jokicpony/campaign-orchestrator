@@ -640,7 +640,7 @@ export const CopywriterPanel = forwardRef<CopywriterHandle, CopywriterPanelProps
 
             {/* Structured Prompt Composer */}
             <div className="shrink-0 border-b border-border bg-background-secondary px-3 py-2.5 space-y-2.5">
-                {/* Mode pills + Auto-place toggle */}
+                {/* Mode pills */}
                 <div className="flex items-center justify-between flex-wrap gap-2">
                     <div className="inline-flex p-0.5 rounded-lg bg-background border border-border" role="tablist" aria-label="Copy output mode">
                         {OUTPUT_MODES.map(m => (
@@ -661,17 +661,13 @@ export const CopywriterPanel = forwardRef<CopywriterHandle, CopywriterPanelProps
                         ))}
                     </div>
 
-                    {outputMode !== 'story' && (
-                        <label className="inline-flex items-center gap-1.5 text-[11px] text-foreground-muted cursor-pointer select-none">
-                            <input
-                                type="checkbox"
-                                checked={autoPlace}
-                                onChange={e => setAutoPlace(e.target.checked)}
-                                disabled={busy}
-                                className="rounded border-border accent-purple-500"
-                            />
-                            Auto-place
-                        </label>
+                    {targetRow?.creativeNote?.trim() && (
+                        <span
+                            className="text-[10px] text-foreground-subtle truncate max-w-[140px]"
+                            title={`Creative note for ${adNumber}: ${targetRow.creativeNote}`}
+                        >
+                            Creative note ✓
+                        </span>
                     )}
                 </div>
 
@@ -808,20 +804,33 @@ export const CopywriterPanel = forwardRef<CopywriterHandle, CopywriterPanelProps
                                     <span>
                                         {fillableRows.length > 0
                                             ? `Fill all empty (${fillableRows.length})`
-                                            : 'All ads filled'}
+                                            : untypedRowCount > 0
+                                                ? `Pick ad type to fill (${untypedRowCount})`
+                                                : 'All ads filled'}
                                     </span>
                                 </button>
                             )}
-                        </>
-                    )}
 
-                    {targetRow?.creativeNote?.trim() && (
-                        <span
-                            className="ml-auto text-[10px] text-foreground-subtle truncate max-w-[140px]"
-                            title={`Creative note for ${adNumber}: ${targetRow.creativeNote}`}
-                        >
-                            Note ✓
-                        </span>
+                            {outputMode !== 'story' && (
+                                <label
+                                    title={canFillTarget
+                                        ? 'Drop generated copy straight into empty slots (never overwrites filled slots)'
+                                        : 'No empty slots in this ad — results appear below to drag or swap in'}
+                                    className={`inline-flex items-center gap-1.5 text-[11px] select-none ml-auto ${canFillTarget
+                                        ? 'text-foreground-muted cursor-pointer hover:text-foreground'
+                                        : 'text-foreground-subtle/60 cursor-default'}`}
+                                >
+                                    <input
+                                        type="checkbox"
+                                        checked={autoPlace}
+                                        onChange={e => setAutoPlace(e.target.checked)}
+                                        disabled={busy || !canFillTarget}
+                                        className="rounded border-border accent-purple-500"
+                                    />
+                                    Auto-place
+                                </label>
+                            )}
+                        </>
                     )}
                 </div>
 
@@ -881,7 +890,21 @@ export const CopywriterPanel = forwardRef<CopywriterHandle, CopywriterPanelProps
                     <div className="p-4 rounded-lg border border-dashed border-border text-center space-y-1.5">
                         <Sparkles className="w-5 h-5 text-purple-300 mx-auto" />
                         <p className="text-xs text-foreground-muted">
-                            Pick an angle chip, add an optional tweak, and hit <strong className="text-foreground">Fill</strong> or <strong className="text-foreground">Fill all empty</strong>.
+                            {outputMode === 'story' ? (
+                                <>Describe the story above, then hit <strong className="text-foreground">Write story</strong>.</>
+                            ) : !canFillTarget && !needsType ? (
+                                <>This ad&apos;s slots are full. Hit <strong className="text-foreground">{primaryCtaLabel}</strong> for alternatives you can drag in.</>
+                            ) : needsType ? (
+                                <>Pick an ad type above to fill open slots, or hit <strong className="text-foreground">{primaryCtaLabel}</strong>.</>
+                            ) : autoPlace ? (
+                                <>
+                                    Pick an angle, add an optional tweak, and hit <strong className="text-foreground">Fill</strong>
+                                    {fillableRows.length > 0 ? <> or <strong className="text-foreground">Fill all empty</strong></> : null}
+                                    {' '}to auto-place into empty slots.
+                                </>
+                            ) : (
+                                <>Pick an angle and hit <strong className="text-foreground">{primaryCtaLabel}</strong> to review cards before placing.</>
+                            )}
                         </p>
                         <p className="text-[11px] text-foreground-subtle">
                             {readyLinks === 0 && !notes.trim()

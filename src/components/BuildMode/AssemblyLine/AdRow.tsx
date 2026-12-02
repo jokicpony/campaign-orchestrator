@@ -2,7 +2,7 @@
 
 import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { MoreVertical, Copy, Trash2, FileText, Link, AlertTriangle, X, MessageSquare, Send, Settings2, Sparkles, Type } from 'lucide-react';
+import { MoreVertical, Copy, Trash2, FileText, Link, AlertTriangle, X, MessageSquare, Send, Settings2, Sparkles, Type, Eraser } from 'lucide-react';
 import { ReadyBadge } from '@/components/ReadyBadge';
 import { rowIssues, type RowIssueField } from '@/lib/rowIssues';
 import { AdRow as AdRowType, CopyItem, SlotItem, Asset, AdType, AdComment, GlobalPromptSettings, mergeAdTypes, normalizeHeadlineSlots, CTA_OPTIONS, CallToAction } from '@/types';
@@ -109,6 +109,19 @@ export function AdRow({
     const [showNamingSettings, setShowNamingSettings] = useState(false);
     const [isEditingAngleName, setIsEditingAngleName] = useState(false);
     const [isPlayingVideo, setIsPlayingVideo] = useState(false);
+    const [showCreativeNote, setShowCreativeNote] = useState(false);
+    const creativeNoteOpen = showCreativeNote || !!row.creativeNote?.trim();
+    const hasAnyCopy = row.slots.primaryTexts.some(Boolean) || row.slots.headlines.some(Boolean);
+    const handleClearCopy = () => {
+        onUpdate({
+            slots: {
+                ...row.slots,
+                primaryTexts: row.slots.primaryTexts.map(() => null),
+                headlines: row.slots.headlines.map(() => null),
+            },
+        });
+        setShowMenu(false);
+    };
     // The ad name saves itself from the naming template once the row has an
     // angle name and a type (or someone has opened the naming panel), so Review
     // and publish never see a row without one.
@@ -637,17 +650,43 @@ export function AdRow({
                 </p>
             )}
 
-            {/* Optional 1-line creative note for the Copywriter */}
-            <div className="mb-3 flex items-center gap-2">
-                <Sparkles className="w-3.5 h-3.5 text-purple-400/70 shrink-0" />
-                <input
-                    type="text"
-                    value={row.creativeNote || ''}
-                    onChange={(e) => onUpdate({ creativeNote: e.target.value.slice(0, 500) })}
-                    placeholder="Creative note for AI copywriter (e.g. UGC creator unboxes product outdoors, close-up at 0:04)…"
-                    aria-label="Creative note for AI copywriter"
-                    className="flex-1 min-w-0 h-7 px-2.5 rounded-md bg-background/70 border border-border/60 text-xs text-foreground placeholder:text-foreground-subtle/70 focus:outline-none focus:border-purple-400/60"
-                />
+            {/* Optional 1-line creative note for the Copywriter (collapsed until toggled or filled) */}
+            <div className="mb-3">
+                {creativeNoteOpen ? (
+                    <div className="flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-purple-400/70 shrink-0" />
+                        <input
+                            type="text"
+                            autoFocus={showCreativeNote && !row.creativeNote?.trim()}
+                            value={row.creativeNote || ''}
+                            onChange={(e) => onUpdate({ creativeNote: e.target.value.slice(0, 500) })}
+                            onBlur={() => { if (!row.creativeNote?.trim()) setShowCreativeNote(false); }}
+                            onKeyDown={(e) => { if (e.key === 'Escape' && !row.creativeNote?.trim()) setShowCreativeNote(false); }}
+                            placeholder="Tell AI what's happening in the visual so hooks match it (e.g. UGC creator unboxes product in the rain, shows close-up at 0:04)…"
+                            aria-label="Creative note for AI copywriter"
+                            className="flex-1 min-w-0 h-7 px-2.5 rounded-md bg-background/70 border border-border/60 text-xs text-foreground placeholder:text-foreground-subtle/70 focus:outline-none focus:border-purple-400/60"
+                        />
+                        <button
+                            type="button"
+                            onClick={() => { onUpdate({ creativeNote: '' }); setShowCreativeNote(false); }}
+                            title="Clear and hide creative note"
+                            aria-label="Clear creative note"
+                            className="p-1 rounded text-foreground-subtle hover:text-foreground hover:bg-background-tertiary transition-colors"
+                        >
+                            <X className="w-3 h-3" />
+                        </button>
+                    </div>
+                ) : (
+                    <button
+                        type="button"
+                        onClick={() => setShowCreativeNote(true)}
+                        title="Describe what's happening in this image or video so the Copywriter writes visual-aware hooks"
+                        className="inline-flex items-center gap-1.5 text-[11px] text-foreground-subtle hover:text-purple-300 transition-colors"
+                    >
+                        <Sparkles className="w-3 h-3 text-purple-400/70" />
+                        <span>+ Add creative note for AI</span>
+                    </button>
+                )}
             </div>
 
             {/* Comment Thread Panel (Expandable) - now below header */}
@@ -969,6 +1008,15 @@ export function AdRow({
                                 >
                                     <FileText className="w-4 h-4" />
                                     Duplicate Structure
+                                </button>
+                                <button
+                                    onClick={handleClearCopy}
+                                    disabled={!hasAnyCopy}
+                                    title="Clear all headlines and primary texts on this ad (keeps assets, URL, CTA, and name)"
+                                    className="w-full flex items-center gap-2 px-3 py-2 text-sm hover:bg-background transition-colors disabled:opacity-40 disabled:pointer-events-none"
+                                >
+                                    <Eraser className="w-4 h-4" />
+                                    Clear Copy
                                 </button>
                                 <button
                                     onClick={() => { onDelete(); setShowMenu(false); }}

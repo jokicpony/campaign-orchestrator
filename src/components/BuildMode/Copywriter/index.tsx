@@ -833,7 +833,7 @@ export const CopywriterPanel = forwardRef<CopywriterHandle, CopywriterPanelProps
                                         disabled={busy || !canFillTarget}
                                         className="rounded border-border accent-purple-500"
                                     />
-                                    Auto-place
+                                    Auto-place generated copy
                                 </label>
                             )}
                         </>

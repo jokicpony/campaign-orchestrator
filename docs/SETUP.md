@@ -265,7 +265,7 @@ then redeploy. Later updates: `PROJECT_ID=<project-id> bash functions/transcode-
    angle presets, and Gemini model choice.
 5. Create a campaign tab, open **Assets** and paste a Google Drive folder URL,
    build an ad in **Assembly** (optionally add product links/notes in the
-   Copywriter's **Context** ribbon, add a 1-line creative note, and try **Fill**
+   Copywriter's **Context** ribbon and try **Fill**
    or **Fill all empty**), switch to **Review** and **Approve** it, then click
    **Publish** to send it to a new test campaign. Everything is created
    **paused** — check it in Ads Manager, then delete it.

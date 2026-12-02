@@ -47,7 +47,7 @@ buyers firmly in control of every creative decision.
 
 ### Build Mode (Creative Strategist / Copywriter)
 - **Focus & All Ads views** — work one ad at a time in **Focus** (creative stack
-  + 1-line creative note on the left, Copy Workbench docked on the right) or
+  on the left, Copy Workbench docked on the right) or
   scan the whole launch in **All ads**.
 - **Modern Meta ad formats** — **Multi-Media** (up to 10 images and videos;
   same-name aspect ratios like `Hero_1x1` and `Hero_9x16` stack automatically
@@ -60,8 +60,7 @@ buyers firmly in control of every creative decision.
     (up to 5 public URLs, Google Docs/Sheets/Slides, or PDFs condensed once into
     fact sheets, plus campaign notes). Pairs output mode pills (**Fill empty**,
     **Primary text**, **Headlines**, **Story**), combinable built-in & custom
-    team **Angle Presets**, a single tweak box, per-ad **Creative notes** so
-    hooks match what happens visually, silent em-dash/en-dash removal, and
+    team **Angle Presets**, a single tweak box, silent em-dash/en-dash removal, and
     one-click **Fill** or **Fill all empty** across the whole campaign.
   - **Top performers** — imports the highest-spending headlines and primary
     texts from the last 90 days of your Meta ad account (filterable by product

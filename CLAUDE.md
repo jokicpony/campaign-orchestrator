@@ -277,10 +277,9 @@ Things that aren't obvious from the code but cost time when forgotten.
 - **Em dashes & en dashes are stripped silently** (`RULES` +
   `sanitizeCopyPunctuation` in `src/lib/ai/prompts.ts`; numeric ranges like
   `28–45` become `28-45`).
-- **Custom angle presets & per-ad creative notes:** team presets live in
+- **Custom angle presets:** team presets live in
   `settings/global.copyPresets` (Settings → Copywriter) and combine with the
-  workbench tweak box (`combineDirection`). `AdRow.creativeNote` flows into
-  `buildRowMessage` as `"What's in this creative: ..."`.
+  workbench tweak box (`combineDirection`).
 - **`Fill all empty` shares context across rows**: sequential batch fill reuses
   fetched context pages and reads latest `rowsRef` between rows so `teamPicks`
   includes copy just placed into earlier ads.

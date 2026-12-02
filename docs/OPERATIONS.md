@@ -218,6 +218,6 @@ the Campaign Context notes instead. Google Drive/Docs links must be shared as
   Meta's rate limits, with per-batch upload and video-ready deduplication.
 - **Gemini-only Copywriter with one team key** — keeps setup simple, enables
   prefix caching across a campaign, and tracks team usage in one place. Steered
-  via built-in and custom team angle presets, plain-English tweaks, per-ad
-  creative notes, and Campaign Context links/notes right inside the Copywriter
+  via built-in and custom team angle presets, plain-English tweaks,
+  and Campaign Context links/notes right inside the Copywriter
   (em dashes and en dashes are removed silently in both the prompt and parser).

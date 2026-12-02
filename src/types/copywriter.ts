@@ -43,7 +43,6 @@ export interface CopyRowContext {
     cardCount?: number;                    // Carousel cards (assets)
     callToAction?: string;
     destinationUrl?: string | null;
-    creativeNote?: string;                 // Optional 1-line note on what happens visually in the creative
     winners: CopyWinner[];
     existing: { type: 'headline' | 'primary_text'; text: string }[];
     destinationPage?: { title: string; text: string };

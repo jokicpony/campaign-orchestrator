@@ -109,8 +109,6 @@ export function AdRow({
     const [showNamingSettings, setShowNamingSettings] = useState(false);
     const [isEditingAngleName, setIsEditingAngleName] = useState(false);
     const [isPlayingVideo, setIsPlayingVideo] = useState(false);
-    const [showCreativeNote, setShowCreativeNote] = useState(false);
-    const creativeNoteOpen = showCreativeNote || !!row.creativeNote?.trim();
     const hasAnyCopy = row.slots.primaryTexts.some(Boolean) || row.slots.headlines.some(Boolean);
     const handleClearCopy = () => {
         onUpdate({
@@ -642,52 +640,13 @@ export function AdRow({
 
             {/* Focus: the full ad name the naming template builds, so nobody has to hover for it */}
             {focus && (
-                <p className="-mt-3 mb-3 pl-11 flex items-baseline gap-2 min-w-0 text-xs text-foreground-subtle">
+                <p className="-mt-3 mb-4 pl-11 flex items-baseline gap-2 min-w-0 text-xs text-foreground-subtle">
                     <span className="shrink-0">Ad name</span>
                     {row.generatedAdName
                         ? <span className="font-mono text-foreground-muted truncate">{row.generatedAdName}</span>
                         : <span className="italic truncate">Builds itself once the ad has an angle name and a type</span>}
                 </p>
             )}
-
-            {/* Optional 1-line creative note for the Copywriter (collapsed until toggled or filled) */}
-            <div className="mb-3">
-                {creativeNoteOpen ? (
-                    <div className="flex items-center gap-1.5">
-                        <Sparkles className="w-3.5 h-3.5 text-purple-400/70 shrink-0" />
-                        <input
-                            type="text"
-                            autoFocus={showCreativeNote && !row.creativeNote?.trim()}
-                            value={row.creativeNote || ''}
-                            onChange={(e) => onUpdate({ creativeNote: e.target.value.slice(0, 500) })}
-                            onBlur={() => { if (!row.creativeNote?.trim()) setShowCreativeNote(false); }}
-                            onKeyDown={(e) => { if (e.key === 'Escape' && !row.creativeNote?.trim()) setShowCreativeNote(false); }}
-                            placeholder="Tell AI what's happening in the visual so hooks match it (e.g. UGC creator unboxes product in the rain, shows close-up at 0:04)…"
-                            aria-label="Creative note for AI copywriter"
-                            className="flex-1 min-w-0 h-7 px-2.5 rounded-md bg-background/70 border border-border/60 text-xs text-foreground placeholder:text-foreground-subtle/70 focus:outline-none focus:border-purple-400/60"
-                        />
-                        <button
-                            type="button"
-                            onClick={() => { onUpdate({ creativeNote: '' }); setShowCreativeNote(false); }}
-                            title="Clear and hide creative note"
-                            aria-label="Clear creative note"
-                            className="p-1 rounded text-foreground-subtle hover:text-foreground hover:bg-background-tertiary transition-colors"
-                        >
-                            <X className="w-3 h-3" />
-                        </button>
-                    </div>
-                ) : (
-                    <button
-                        type="button"
-                        onClick={() => setShowCreativeNote(true)}
-                        title="Describe what's happening in this image or video so the Copywriter writes visual-aware hooks"
-                        className="inline-flex items-center gap-1.5 text-[11px] text-foreground-subtle hover:text-purple-300 transition-colors"
-                    >
-                        <Sparkles className="w-3 h-3 text-purple-400/70" />
-                        <span>+ Add creative note for AI</span>
-                    </button>
-                )}
-            </div>
 
             {/* Comment Thread Panel (Expandable) - now below header */}
             <AnimatePresence>

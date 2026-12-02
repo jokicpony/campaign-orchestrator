@@ -388,7 +388,7 @@ assert.ok(pdfDigest.system.startsWith(buildPageDigestPrompt('', '', '').system))
 assert.ok(pdfDigest.system.includes('attached PDF'));
 assert.ok(!/[<>"]/.test(pdfDigest.prompt.match(/title="([^"]*)"/)?.[1] ?? '<'));
 
-// ─── Em-dash removal, creative notes & workbench helpers ────────
+// ─── Em-dash removal & workbench helpers ────────────────────────
 
 assert.match(buildSystemPrompt('', '', []), /Never use em dashes or en dashes/);
 assert.equal(sanitizeCopyPunctuation('No clutter — just clean design.'), 'No clutter, just clean design.');
@@ -400,25 +400,19 @@ const dashParsed = parseGeneratedOutput('[H] Pure Comfort — Zero Bulk\n---\n[P
 assert.equal(dashParsed[0].text, 'Pure Comfort, Zero Bulk');
 assert.equal(dashParsed[1].text, 'Leave heavy gear at home, pack one lightweight bag built for 28-45 minute commutes.');
 
-// Creative note flows into row context and row message
-const noteRow: AdRow = {
-    id: 'r-note',
+// Mode-filtered fill counts & direction combining
+const modeRow: AdRow = {
+    id: 'r-mode',
     angleName: 'Drop Test',
-    creativeNote: 'Creator drops bottle on trail rock, opens lid at 0:04.',
     adType: 'single_video',
     assets: [],
     slots: { primaryTexts: [null, null, null, null, null], headlines: [null, null, null, null, null], destinationUrl: null },
     createdAt: new Date(),
     updatedAt: new Date(),
 };
-const noteCtx = rowContextFor(noteRow, 0, []);
-assert.equal(noteCtx.creativeNote, 'Creator drops bottle on trail rock, opens lid at 0:04.');
-assert.match(buildRowMessage(noteCtx, 'Write hooks'), /What's in this creative: Creator drops bottle on trail rock, opens lid at 0:04\./);
-
-// Mode-filtered fill counts & direction combining
-assert.deepEqual(fillCountsForMode(noteRow, 'both'), { headlines: 3, primaryTexts: 3 });
-assert.deepEqual(fillCountsForMode(noteRow, 'primary_text'), { headlines: 0, primaryTexts: 3 });
-assert.deepEqual(fillCountsForMode(noteRow, 'headline'), { headlines: 3, primaryTexts: 0 });
+assert.deepEqual(fillCountsForMode(modeRow, 'both'), { headlines: 3, primaryTexts: 3 });
+assert.deepEqual(fillCountsForMode(modeRow, 'primary_text'), { headlines: 0, primaryTexts: 3 });
+assert.deepEqual(fillCountsForMode(modeRow, 'headline'), { headlines: 3, primaryTexts: 0 });
 assert.equal(combineDirection('Lead with the offer.', 'Mention code SAVE25.'), 'Lead with the offer. Mention code SAVE25.');
 assert.equal(combineDirection('', '  Short hooks only  '), 'Short hooks only');
 

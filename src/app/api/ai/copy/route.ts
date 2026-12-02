@@ -68,7 +68,6 @@ const writeSchema = z.object({
         cardCount: z.number().int().min(0).max(10).optional(),
         callToAction: short(50).optional(),
         destinationUrl: short(2048).nullable().optional(),
-        creativeNote: short(500).optional(),
         winners: z.array(winnerSchema).max(20),
         existing: z.array(z.object({ type: z.enum(['headline', 'primary_text']), text: short(COPY_TEXT_MAX) })).max(20),
         destinationPage: z.object({ title: short(500), text: short(PAGE_TEXT_LIMIT + 100) }).optional(),

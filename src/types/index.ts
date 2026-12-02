@@ -215,7 +215,6 @@ export interface AdComment {
 export interface AdRow {
     id: string;
     angleName?: string;  // Name/label for this ad angle (e.g., "Holiday Sale", "Social Proof")
-    creativeNote?: string; // Optional 1-line visual note for the copywriter (what's shown in the image/video)
     assets: Asset[];  // In order; the first asset leads
     slots: AdRowSlots;
     adType?: AdType;  // multi_media, carousel, single_image or single_video

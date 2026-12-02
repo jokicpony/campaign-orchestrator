@@ -666,15 +666,6 @@ export const CopywriterPanel = forwardRef<CopywriterHandle, CopywriterPanelProps
                             </button>
                         ))}
                     </div>
-
-                    {targetRow?.creativeNote?.trim() && (
-                        <span
-                            className="text-[10px] text-foreground-subtle truncate max-w-[140px]"
-                            title={`Creative note for ${adNumber}: ${targetRow.creativeNote}`}
-                        >
-                            Creative note ✓
-                        </span>
-                    )}
                 </div>
 
                 {/* Ad type picker if the current ad has no type yet */}

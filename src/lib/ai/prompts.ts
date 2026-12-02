@@ -71,7 +71,6 @@ export const KILL_TERM_MAX = 200;
 export const COPY_PRESETS_MAX = 20;
 export const COPY_PRESET_LABEL_MAX = 40;
 export const COPY_PRESET_TEXT_MAX = 400;
-export const CREATIVE_NOTE_MAX = 500;
 
 /** A page read from the web, fenced so the model can tell it from our instructions. */
 function pageBlock(title: string, url: string, text: string): string {
@@ -242,7 +241,6 @@ export function buildRowMessage(row: CopyRowContext, instruction: string, pageIn
     }
     if (row.callToAction) lines.push(`Call to action button: ${row.callToAction}`);
     if (row.destinationUrl) lines.push(`Destination: ${row.destinationUrl}`);
-    if (row.creativeNote?.trim()) lines.push(`What's in this creative: ${row.creativeNote.trim()}`);
 
     if (row.winners.length > 0) {
         lines.push('', 'WINNING COPY IN THIS AD (from past top performers):');

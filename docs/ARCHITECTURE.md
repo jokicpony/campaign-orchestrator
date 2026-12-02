@@ -211,8 +211,7 @@ Build Mode has three tabs and a Palette panel (which holds the copywriter):
   `FILL_ANGLES` plus custom team presets saved in **Settings → Copywriter**),
   and a single prompt/tweak textarea. Supports **Fill** for the selected ad,
   **Fill all empty (N)** sequential batch filling across every typed ad with
-  open slots (with live progress and Stop), an optional 1-line **Creative
-  note** per ad row, silent em-dash/en-dash removal (`RULES` +
+  open slots (with live progress and Stop), silent em-dash/en-dash removal (`RULES` +
   `sanitizeCopyPunctuation`), follow-up nudges (`Wilder`, `Safer`, `Shorter`,
   `More like top performers`), and collapsible **Earlier runs (N)** history.
 

@@ -52,10 +52,10 @@ interface PaletteProps {
 
 export type PaletteTab = 'write' | 'top' | 'library';
 
-const TAB_META: { id: PaletteTab; label: string; icon: React.ElementType }[] = [
+const TAB_META: { id: PaletteTab; label: string; extra?: string; icon: React.ElementType }[] = [
     { id: 'write', label: 'Copywriter', icon: Sparkles },
     { id: 'top', label: 'Top performers', icon: TrendingUp },
-    { id: 'library', label: 'Library', icon: Paintbrush },
+    { id: 'library', label: 'Library', extra: ' & Write Own', icon: Paintbrush },
 ];
 
 export function Palette({
@@ -211,15 +211,15 @@ export function Palette({
                             key={t.id}
                             onClick={() => { setActiveTab(t.id); onToggleCollapse(); }}
                             className={`p-2 rounded-lg transition-colors ${t.id === 'write' ? 'text-purple-300 hover:bg-purple-500/10' : 'text-foreground-muted hover:text-foreground hover:bg-background-tertiary'}`}
-                            aria-label={`Open ${t.label}`}
-                            title={t.label}
+                            aria-label={`Open ${t.label}${t.extra ?? ''}`}
+                            title={`${t.label}${t.extra ?? ''}`}
                         >
                             <t.icon className="w-4 h-4" />
                         </button>
                     ))}
                 </div>
             ) : (
-                /* Single top tab strip: Copywriter, Top performers, Library */
+                /* Single top tab strip: Copywriter, Top performers, Library & Write Own */
                 <div className="flex items-stretch h-11 pl-1 pr-2 border-b border-border" role="tablist" aria-label="Copy workbench">
                     {TAB_META.map(t => {
                         const badge = t.id === 'top' ? historicalItems.length : t.id === 'library' ? activeItems.length : 0;
@@ -229,12 +229,16 @@ export function Palette({
                                 role="tab"
                                 aria-selected={activeTab === t.id}
                                 onClick={() => setActiveTab(t.id)}
+                                title={`${t.label}${t.extra ?? ''}`}
                                 className={`flex items-center gap-1.5 px-2.5 text-xs font-medium transition-colors relative whitespace-nowrap ${activeTab === t.id
                                     ? 'text-foreground'
                                     : 'text-foreground-muted hover:text-foreground'}`}
                             >
                                 <t.icon className={`w-3.5 h-3.5 shrink-0 ${t.id === 'write' ? 'text-purple-400' : ''}`} />
-                                <span>{t.label}</span>
+                                <span>
+                                    {t.label}
+                                    {t.extra && <span className="hidden @sm/palette:inline">{t.extra}</span>}
+                                </span>
                                 {badge > 0 && (
                                     <span className={`px-1.5 py-0.5 text-[10px] font-semibold rounded-full tabular-nums ${activeTab === t.id
                                         ? 'bg-accent-primary/20 text-accent-primary'

@@ -18,6 +18,7 @@ export default function Home() {
     activeCampaign,
     activeCampaignId,
     loading: campaignsLoading,
+    activeCampaignLoading,
     saving,
     error,
     isLocked,
@@ -154,7 +155,7 @@ export default function Home() {
     void flushPendingSave();
   }, [activeCampaignId, isLocked, debouncedSave, flushPendingSave]);
 
-  useThumbnailResolver(localCampaignState, handleThumbnailsResolved);
+  useThumbnailResolver(activeCampaignLoading ? null : localCampaignState, handleThumbnailsResolved);
 
   // Handle campaign updates bound to a specific campaign ID (prevents late async
   // callbacks from an unmounted campaign tab from overwriting another campaign).
@@ -354,6 +355,11 @@ export default function Home() {
             >
               Create Your First Campaign
             </button>
+          </div>
+        ) : activeCampaignLoading ? (
+          <div className="flex flex-col items-center justify-center h-full gap-3">
+            <Loader2 className="w-7 h-7 animate-spin text-accent-primary" />
+            <p className="text-sm text-foreground-muted">Loading campaign...</p>
           </div>
         ) : mode === 'build' && displayCampaign ? (
           <BuildMode

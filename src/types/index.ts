@@ -254,6 +254,11 @@ export interface Campaign {
     lockedBy?: string;
     lockedAt?: Date;
     rows: AdRow[];
+    /** Present on migrated/new campaigns whose rows live in campaigns/{id}/rows/{rowId}. */
+    rowsStorage?: 'subcollection';
+    /** Denormalized counts on parent doc so Archived view doesn't need to fetch subcollection rows. */
+    rowCount?: number;
+    publishedRowCount?: number;
     palette: {
         historical: CopyItem[];
         active: CopyItem[];

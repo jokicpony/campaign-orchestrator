@@ -63,7 +63,7 @@ Four separate gates. Each fails closed.
 
    | Path | Access |
    |---|---|
-   | `campaigns/{id}`, `settings/global` | any team member |
+   | `campaigns/{id}`, `campaigns/{id}/rows/{rowId}`, `settings/global` | any team member |
    | `users/{uid}/**` | that user only |
    | `serverSecrets/{uid}` | **no client, ever** — backend only |
    | `aiUsage/*`, `campaignCleanup/*` | no client — backend only (Usage read via `GET /api/ai/usage`) |
@@ -97,14 +97,14 @@ Firestore (Native mode). Types are in `src/types/index.ts`.
 
 | Path | Holds | Written by |
 |---|---|---|
-| `campaigns/{id}` | A workspace tab: `name`, `status`, `archiveStatus`, `position`, `brief` (`keyMessages` = copywriter notes, `contextLinks`, `contextPages` = summarized text from links and row landing pages, `driveFolderUrl`), `palette` (copy library), `rows[]`, lock fields (`lockedBy`, `lockedByName`, `lockedAt`), `lastOpenedAt`, `deletionWarnedAt` | Client; `deletionWarnedAt` and deletes by the cleanup job |
-| `campaigns/{id}.rows[]` | One ad: `assets[]` (Drive file id, name, dimensions…), `slots` (5 primary texts, 5+ headlines), `adType`, URL, `callToAction`, `namingValues`, `generatedAdName`, `reviewStatus`, `comments[]`, `lastPublishedAt`, `metaAdId` | Client |
+| `campaigns/{id}` | A workspace tab: `name`, `status`, `archiveStatus`, `position`, `brief` (`keyMessages` = copywriter notes, `contextLinks`, `contextPages` = summarized text from links and row landing pages, `driveFolderUrl`), `palette` (copy library), `rowsStorage: 'subcollection'`, denormalized `rowCount` / `publishedRowCount`, lock fields (`lockedBy`, `lockedByName`, `lockedAt`), `lastOpenedAt`, `deletionWarnedAt` | Client; `deletionWarnedAt` and recursive deletes by the cleanup job |
+| `campaigns/{id}/rows/{rowId}` | One ad: `position` (0-based order), `assets[]` (Drive file id, name, dimensions…), `slots` (5 primary texts, 5+ headlines), `adType`, URL, `callToAction`, `namingValues`, `generatedAdName`, `reviewStatus`, `comments[]`, `lastPublishedAt`, `metaAdId`. Diff-written in `writeBatch` chunks; legacy parent `rows[]` arrays migrate automatically on first edit or via `scripts/migrate-rows-to-subcollection.mjs` | Client |
 | `settings/global` | Team-wide settings: `brandVoice`, `targetPersonas`, `killList`, `copyModel`, `autoDeleteOldCampaigns`, ad-type aliases, naming templates, URL parameters, `defaultAdAccountId`, `defaultAgeMin` | Client (Settings modal) |
 | `users/{uid}` | Profile | Client |
 | `users/{uid}/integrations/meta` | Meta connection **metadata**: ad accounts, Pages (with Instagram ids), selections, expiry. No token | Backend on OAuth callback; client on account/Page selection |
 | `serverSecrets/{uid}` | `meta.accessToken` + `expiresAt` | Backend only |
 | `campaignCleanup/{day}` | One UTC day's cleanup run: `mode`, `checked`, and the `warned`, `deleted`, `due` and `failed` campaigns | Backend only (`src/lib/server/campaignCleanup.ts`) |
-| `aiUsage/{day}_{model}` | One model's AI usage for one UTC day, team-wide: `kinds.{write,fill,story,page}` (calls, input, cached and output tokens, `costMicros`) and `people.{uid}` (email, calls, `costMicros`). No copy text | Backend only (`src/lib/server/aiUsage.ts`); read via `GET /api/ai/usage` |
+| `aiUsage/{day}_{model}_{uid}` | Per-user sharded AI usage for one model on one UTC day (`kinds.{write,fill,story,page}` + `people.{uid}`), aggregated per `(day, model)` on read (merges legacy unsharded `{day}_{model}` docs cleanly). No copy text | Backend only (`src/lib/server/aiUsage.ts`); read via `GET /api/ai/usage` |
 
 Browser storage: the Drive token in `localStorage` (`mco.driveToken`, 55 min)
 and mirrored into a `SameSite=Strict` cookie scoped to `/api/video-proxy`,

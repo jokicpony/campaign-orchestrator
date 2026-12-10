@@ -100,7 +100,15 @@ export async function runCampaignCleanup({ now = new Date(), delete: doDelete }:
                     result.due.push(info);
                 } else {
                     deletesClaimed++;
+                    // Precondition on the parent doc first so a campaign opened or edited since
+                    // the read is untouched (including its rows subcollection).
                     await doc.ref.delete({ lastUpdateTime: doc.updateTime });
+                    // Now recursively clean up the campaigns/{id}/rows subcollection.
+                    await db.recursiveDelete(doc.ref).catch(subErr => {
+                        logger.warn('cleanup', 'Subcollection cleanup failed after parent delete', {
+                            id: info.id, error: serializeError(subErr),
+                        });
+                    });
                     result.deleted.push(info);
                     logger.info('cleanup', 'Campaign deleted', { ...info });
                 }

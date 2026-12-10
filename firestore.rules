@@ -7,7 +7,8 @@ rules_version = '2';
 //   users/{uid}                      — profile
 //   users/{uid}/integrations/meta    — Meta connection METADATA (no token)
 //   users/{uid}/settings/global      — unused (all settings are team-wide)
-//   campaigns/{campaignId}           — shared team workspace
+//   campaigns/{campaignId}           — shared team workspace (metadata, brief, palette)
+//   campaigns/{campaignId}/rows/{id} — individual ad rows (ordered by position)
 //   settings/global                  — shared org-wide settings
 //   serverSecrets/{uid}              — Meta access token, backend-only (denied below)
 //   aiUsage/{day_model}              — AI usage totals, backend-only (catch-all deny)
@@ -50,6 +51,10 @@ service cloud.firestore {
     // Concurrent-edit protection is handled in-app via atomic lock transactions.
     match /campaigns/{campaignId} {
       allow read, write: if isTeamMember();
+
+      match /rows/{rowId} {
+        allow read, write: if isTeamMember();
+      }
     }
 
     // Org-wide settings (brand voice, copywriter model, naming templates, default ad account).

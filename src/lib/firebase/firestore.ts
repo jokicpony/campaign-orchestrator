@@ -3,7 +3,6 @@ import {
     getDoc,
     setDoc,
     updateDoc,
-    deleteDoc,
     collection,
     query,
     getDocs,
@@ -11,10 +10,20 @@ import {
     runTransaction,
     serverTimestamp,
     Timestamp,
+    writeBatch,
+    deleteField,
 } from 'firebase/firestore';
 import { db } from './config';
-import { Campaign, CampaignBrief, GlobalPromptSettings, DEFAULT_GLOBAL_SETTINGS, mergeAdTypes } from '@/types';
+import { AdRow, Campaign, CampaignBrief, GlobalPromptSettings, DEFAULT_GLOBAL_SETTINGS, mergeAdTypes } from '@/types';
 import { retireFlexible } from '@/types/ad-types';
+import {
+    buildRowSnapshot,
+    chunkOps,
+    diffRows,
+    stripRuntimeFields,
+    type PositionedRow,
+    type RowSnapshotMap,
+} from './rowSync';
 
 // ============================================
 // Type Converters
@@ -81,22 +90,75 @@ function fromFirestoreData<T>(data: Record<string, unknown>): T {
 // ============================================
 
 const campaignsCollection = collection(db, 'campaigns');
+const rowsCollectionFor = (campaignId: string) => collection(db, 'campaigns', campaignId, 'rows');
+
+// Last committed row fingerprints per campaign (subcollection storage), used so
+// `updateCampaign` only writes rows that were added, modified, reordered, or deleted.
+const lastPersistedRows = new Map<string, RowSnapshotMap>();
 
 /** A campaign as the app uses it: dates restored, and retired Flexible rows opened as Multi-Media. */
 function campaignFromDoc(data: Record<string, unknown>, id: string): Campaign {
     const campaign = fromFirestoreData<Campaign>(data);
-    return { ...campaign, id, rows: (campaign.rows ?? []).map(retireFlexible) };
+    const isSubcollection = campaign.rowsStorage === 'subcollection';
+    const rows = isSubcollection ? [] : (campaign.rows ?? []).map(retireFlexible);
+    const rowCount = isSubcollection
+        ? (typeof campaign.rowCount === 'number' ? campaign.rowCount : 0)
+        : rows.length;
+    const publishedRowCount = isSubcollection
+        ? (typeof campaign.publishedRowCount === 'number' ? campaign.publishedRowCount : 0)
+        : rows.filter(r => r.lastPublishedAt).length;
+    return { ...campaign, id, rows, rowCount, publishedRowCount };
+}
+
+function rowFromSubdoc(data: Record<string, unknown>, id: string): { row: AdRow; position: number } {
+    const raw = fromFirestoreData<AdRow & { position?: number }>(data);
+    const position = typeof raw.position === 'number' ? raw.position : Number.MAX_SAFE_INTEGER;
+    const { position: _pos, ...rest } = raw;
+    void _pos;
+    return {
+        row: retireFlexible({ ...rest, id } as AdRow),
+        position,
+    };
 }
 
 export async function getCampaign(campaignId: string): Promise<Campaign | null> {
     const docRef = doc(db, 'campaigns', campaignId);
-    const docSnap = await getDoc(docRef);
+    const [docSnap, rowsSnap] = await Promise.all([
+        getDoc(docRef),
+        getDocs(rowsCollectionFor(campaignId)),
+    ]);
 
     if (!docSnap.exists()) {
+        lastPersistedRows.delete(campaignId);
         return null;
     }
 
-    return campaignFromDoc(docSnap.data(), docSnap.id);
+    const data = docSnap.data();
+    const base = campaignFromDoc(data, docSnap.id);
+
+    if (data.rowsStorage === 'subcollection' || !rowsSnap.empty) {
+        const entries = rowsSnap.docs.map(d => rowFromSubdoc(d.data(), d.id));
+        entries.sort((a, b) => {
+            if (a.position !== b.position) return a.position - b.position;
+            const at = a.row.createdAt ? new Date(a.row.createdAt).getTime() : 0;
+            const bt = b.row.createdAt ? new Date(b.row.createdAt).getTime() : 0;
+            return at - bt;
+        });
+        const rows = entries.map(e => e.row);
+        lastPersistedRows.set(campaignId, buildRowSnapshot(rows as unknown as PositionedRow[]));
+        return {
+            ...base,
+            rows,
+            rowsStorage: 'subcollection',
+            rowCount: rows.length,
+            publishedRowCount: rows.filter(r => r.lastPublishedAt).length,
+        };
+    }
+
+    // Legacy campaign whose rows still live on the parent document; leaving it out
+    // of `lastPersistedRows` ensures the first edit migrates all rows cleanly.
+    lastPersistedRows.delete(campaignId);
+    return base;
 }
 
 export async function createCampaign(userId: string, name: string): Promise<Campaign> {
@@ -107,22 +169,23 @@ export async function createCampaign(userId: string, name: string): Promise<Camp
         contextPages: [],
     };
 
-    const newCampaign: Omit<Campaign, 'id'> = {
+    const now = new Date();
+    const parentFields = {
         name,
-        status: 'draft',
-        rows: [],
+        status: 'draft' as const,
+        rowsStorage: 'subcollection' as const,
+        rowCount: 0,
+        publishedRowCount: 0,
         palette: {
             historical: [],
             active: [],
         },
         brief: defaultBrief,
-        createdAt: new Date(),
-        updatedAt: new Date(),
     };
 
-    // Add Firestore-specific fields for shared workspace
+    // Add Firestore-specific fields for shared workspace (no embedded `rows` array)
     const firestoreData = {
-        ...toFirestoreData(newCampaign),
+        ...toFirestoreData(parentFields),
         createdBy: userId,  // Who created it (for attribution, not access control)
         lockedBy: null,
         lockedAt: null,
@@ -133,31 +196,21 @@ export async function createCampaign(userId: string, name: string): Promise<Camp
 
     const docRef = doc(campaignsCollection);
     await setDoc(docRef, firestoreData);
+    lastPersistedRows.set(docRef.id, new Map());
 
     return {
-        ...newCampaign,
+        ...parentFields,
         id: docRef.id,
+        rows: [],
+        createdAt: now,
+        updatedAt: now,
     };
 }
 
 // Strip runtime-only cachedThumbnail from Asset objects before persisting.
 // These are base64 data URLs (30-100KB each) that get re-fetched from Google Drive on load.
 export function stripCachedThumbnails<T>(data: T): T {
-    if (data === null || data === undefined) return data;
-    if (data instanceof Date || data instanceof Timestamp) return data;
-    if (Array.isArray(data)) {
-        return data.map(item => stripCachedThumbnails(item)) as unknown as T;
-    }
-    if (typeof data === 'object') {
-        const result: Record<string, unknown> = {};
-        for (const [key, value] of Object.entries(data as Record<string, unknown>)) {
-            // Skip cachedThumbnail — it's runtime-only cache
-            if (key === 'cachedThumbnail') continue;
-            result[key] = stripCachedThumbnails(value);
-        }
-        return result as T;
-    }
-    return data;
+    return stripRuntimeFields(data);
 }
 
 export async function updateCampaign(
@@ -165,17 +218,83 @@ export async function updateCampaign(
     updates: Partial<Campaign>
 ): Promise<void> {
     const docRef = doc(db, 'campaigns', campaignId);
+    const { rows, ...metaUpdates } = updates;
 
-    // Strip runtime-only cachedThumbnail data before persisting
-    // These base64 strings can be 30-100KB each and are re-fetched from Drive on load
-    const sanitized = stripCachedThumbnails(updates);
+    // Metadata-only update (name, brief, palette, archiveStatus, etc.): touch only the parent doc
+    if (rows === undefined) {
+        const sanitizedMeta = stripRuntimeFields(metaUpdates);
+        await updateDoc(docRef, {
+            ...toFirestoreData(sanitizedMeta),
+            updatedAt: serverTimestamp(),
+        });
+        return;
+    }
 
-    const firestoreUpdates = {
-        ...toFirestoreData(sanitized),
+    // Row update: diff against the last committed subcollection snapshot so only
+    // added, modified, reordered, or deleted row documents are written.
+    const previous = lastPersistedRows.get(campaignId);
+    const diff = diffRows(previous, rows as unknown as PositionedRow[]);
+    const deletes = [...diff.deletes];
+
+    // If this campaign hasn't been synced into the snapshot cache yet (e.g., first
+    // edit on a legacy campaign), inspect existing subdoc IDs so deletions aren't missed.
+    if (!previous) {
+        const existingSnap = await getDocs(rowsCollectionFor(campaignId));
+        for (const existingDoc of existingSnap.docs) {
+            if (!diff.nextSnapshot.has(existingDoc.id)) {
+                deletes.push(existingDoc.id);
+            }
+        }
+    }
+
+    type RowOp =
+        | { kind: 'set'; id: string; data: Record<string, unknown> }
+        | { kind: 'delete'; id: string };
+
+    const rowOps: RowOp[] = [
+        ...diff.upserts.map(({ row, position }) => ({
+            kind: 'set' as const,
+            id: row.id,
+            data: toFirestoreData({
+                ...stripRuntimeFields(row),
+                position,
+            }) as Record<string, unknown>,
+        })),
+        ...deletes.map(id => ({ kind: 'delete' as const, id })),
+    ];
+
+    const sanitizedMeta = stripRuntimeFields(metaUpdates);
+    const parentUpdate: Record<string, unknown> = {
+        ...toFirestoreData(sanitizedMeta),
+        rowsStorage: 'subcollection',
+        rowCount: diff.rowCount,
+        publishedRowCount: diff.publishedRowCount,
+        rows: deleteField(),
         updatedAt: serverTimestamp(),
     };
 
-    await updateDoc(docRef, firestoreUpdates);
+    // Commit in batches of <= 450 row ops (Firestore's hard limit is 500 ops/batch).
+    // The parent doc update lands in the final batch so `rowsStorage: 'subcollection'`
+    // and `rows: deleteField()` only commit after every row write succeeds.
+    const chunks = rowOps.length > 0 ? chunkOps(rowOps, 450) : [[]];
+    for (let i = 0; i < chunks.length; i++) {
+        const batch = writeBatch(db);
+        for (const op of chunks[i]) {
+            const rowRef = doc(db, 'campaigns', campaignId, 'rows', op.id);
+            if (op.kind === 'set') {
+                batch.set(rowRef, op.data);
+            } else {
+                batch.delete(rowRef);
+            }
+        }
+        if (i === chunks.length - 1) {
+            batch.update(docRef, parentUpdate);
+        }
+        await batch.commit();
+    }
+
+    // Update the snapshot cache only after Firestore confirms every batch committed.
+    lastPersistedRows.set(campaignId, diff.nextSnapshot);
 }
 
 /**
@@ -193,7 +312,19 @@ export async function setCampaignPosition(campaignId: string, position: number):
 
 export async function deleteCampaign(campaignId: string): Promise<void> {
     const docRef = doc(db, 'campaigns', campaignId);
-    await deleteDoc(docRef);
+    const rowsSnap = await getDocs(rowsCollectionFor(campaignId));
+    const chunks = rowsSnap.docs.length > 0 ? chunkOps(rowsSnap.docs, 450) : [[]];
+    for (let i = 0; i < chunks.length; i++) {
+        const batch = writeBatch(db);
+        for (const rowDoc of chunks[i]) {
+            batch.delete(rowDoc.ref);
+        }
+        if (i === chunks.length - 1) {
+            batch.delete(docRef);
+        }
+        await batch.commit();
+    }
+    lastPersistedRows.delete(campaignId);
 }
 
 /**

@@ -37,10 +37,13 @@ export function ArchivedCampaigns({
         return () => window.removeEventListener('keydown', onKeyDown, true);
     }, [pendingDelete]);
 
-    // Calculate published count for a campaign
-    const getPublishedCount = (campaign: Campaign) => {
-        return campaign.rows.filter(row => row.lastPublishedAt).length;
-    };
+    // Use denormalized counts when present (subcollection campaigns) and fall back to rows[] for legacy docs
+    const getRowCount = (campaign: Campaign) =>
+        typeof campaign.rowCount === 'number' ? campaign.rowCount : campaign.rows.length;
+    const getPublishedCount = (campaign: Campaign) =>
+        typeof campaign.publishedRowCount === 'number'
+            ? campaign.publishedRowCount
+            : campaign.rows.filter(row => row.lastPublishedAt).length;
 
     const handleRestore = async (id: string) => {
         await onRestore(id);
@@ -105,7 +108,7 @@ export function ArchivedCampaigns({
                                             </span>
                                         )}
                                         <span className="text-foreground-subtle">•</span>
-                                        <span>{campaign.rows.length} ads</span>
+                                        <span>{getRowCount(campaign)} ads</span>
                                         <span className="text-foreground-subtle">•</span>
                                         <span>{getPublishedCount(campaign)} published</span>
                                         {(() => {

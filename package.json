@@ -10,7 +10,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --experimental-strip-types --no-warnings scripts/test-multi-media.mts && node --experimental-strip-types --no-warnings scripts/test-ad-creatives.mts && node --experimental-strip-types --no-warnings scripts/test-security-primitives.mts && node --experimental-strip-types --no-warnings scripts/test-copywriter.mts && node --experimental-strip-types --no-warnings scripts/test-top-performers.mts && node --experimental-strip-types --no-warnings scripts/test-request-ids.mts && node --experimental-strip-types --no-warnings scripts/test-active-palette.mts && node --experimental-strip-types --no-warnings scripts/test-campaign-retention.mts && node --experimental-strip-types --no-warnings scripts/test-row-issues.mts"
+    "test": "node --experimental-strip-types --no-warnings scripts/test-multi-media.mts && node --experimental-strip-types --no-warnings scripts/test-ad-creatives.mts && node --experimental-strip-types --no-warnings scripts/test-security-primitives.mts && node --experimental-strip-types --no-warnings scripts/test-copywriter.mts && node --experimental-strip-types --no-warnings scripts/test-top-performers.mts && node --experimental-strip-types --no-warnings scripts/test-request-ids.mts && node --experimental-strip-types --no-warnings scripts/test-active-palette.mts && node --experimental-strip-types --no-warnings scripts/test-campaign-retention.mts && node --experimental-strip-types --no-warnings scripts/test-row-issues.mts && node --experimental-strip-types --no-warnings scripts/test-row-sync.mts"
   },
   "dependencies": {
     "@ai-sdk/google": "^3.0.143",

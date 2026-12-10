@@ -97,7 +97,8 @@ scripts/           — test-multi-media.mts, test-ad-creatives.mts,
                      test-security-primitives.mts, test-copywriter.mts,
                      test-top-performers.mts, test-request-ids.mts,
                      test-active-palette.mts, test-campaign-retention.mts,
-                     test-row-issues.mts (npm test),
+                     test-row-issues.mts, test-row-sync.mts (npm test),
+                     migrate-rows-to-subcollection.mjs (optional legacy backfill),
                      probe-multi-media.mts (live Meta probe)
 firestore.rules    — client access rules + team allowlist (deploy by hand)
 storage.rules      — thumbnail-cache rules, same allowlist (deploy by hand)
@@ -111,14 +112,18 @@ storage.rules      — thumbnail-cache rules, same allowlist (deploy by hand)
   a request body.
 - **Team settings are one Firestore document**, `settings/global`, loaded by
   `useGlobalSettings` and saved whole from the Settings modal.
-- **Rows live inside the campaign document** (`campaigns/{id}.rows[]`);
-  `page.tsx` debounces saves (3 s) bound to the originating campaign ID.
-  Call `flushPendingSave()` before anything that changes the active campaign.
-  The screen's copy (`localCampaignState`) is the truth until every save has
-  landed (`hasPendingEdits`); change rows through `debouncedSave`, never a
-  bare `updateCampaign`. Until Dec 2026 a save coming back replaced the
-  screen with its older copy, which dropped published marks when ads
-  finished close together.
+- **Rows live in a subcollection** (`campaigns/{id}/rows/{rowId}`, ordered by
+  `position`); parent docs hold metadata, brief, palette, `rowsStorage: 'subcollection'`,
+  and denormalized `rowCount`/`publishedRowCount`. `listAllCampaigns()` reads
+  parent docs only and `getCampaign(id)` hydrates rows on demand; `updateCampaign`
+  diffs against the last committed snapshot (`src/lib/firebase/rowSync.ts`) and
+  writes only changed/reordered/deleted row docs in chunked batches (legacy
+  campaigns with embedded `rows[]` migrate automatically on first edit or via
+  `scripts/migrate-rows-to-subcollection.mjs`). `page.tsx` debounces saves (3 s)
+  bound to the originating campaign ID. Call `flushPendingSave()` before anything
+  that changes the active campaign. The screen's copy (`localCampaignState`) is
+  the truth until every save has landed (`hasPendingEdits`); change rows through
+  `debouncedSave`, never a bare `updateCampaign`.
 - **Ids from the browser go through `isMetaId` / `isDriveFileId`**
   (`src/lib/server/ids.ts`) before they're put into a Graph or Drive URL path.
 - **No external state management** — React hooks and props.
@@ -129,7 +134,7 @@ storage.rules      — thumbnail-cache rules, same allowlist (deploy by hand)
 npm run dev     # dev server (http://localhost:3000)
 npm run build   # production build
 npm run lint    # ESLint
-npm test        # 9 offline test suites (Node 22.6+)
+npm test        # 10 offline test suites (Node 22.6+)
 npx firebase-tools deploy --only firestore:rules,storage --project <your-project-id>
 node --experimental-strip-types --no-warnings scripts/probe-multi-media.mts <cmd> --from-firestore <name>
                 # live Meta probe — validate/matrix create nothing; create makes one PAUSED ad

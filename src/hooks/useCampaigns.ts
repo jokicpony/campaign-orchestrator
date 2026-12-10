@@ -30,6 +30,8 @@ interface UseCampaignsReturn {
 
     // Loading states
     loading: boolean;
+    /** True while a subcollection campaign's rows are being fetched for the first time on tab switch. */
+    activeCampaignLoading: boolean;
     saving: boolean;
     error: string | null;
 
@@ -83,6 +85,7 @@ export function useCampaigns(): UseCampaignsReturn {
     const [campaigns, setCampaigns] = useState<Campaign[]>([]);
     const [activeCampaignId, setActiveCampaignId] = useState<string | null>(null);
     const [loading, setLoading] = useState(true);
+    const [activeCampaignLoading, setActiveCampaignLoading] = useState(false);
     const [saving, setSaving] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [isLocked, setIsLocked] = useState(false);
@@ -106,6 +109,8 @@ export function useCampaigns(): UseCampaignsReturn {
     const pendingQueueRef = useRef<Map<string, Partial<Campaign>>>(new Map());
     // Deleted campaign IDs — prevents retrying writes against a deleted doc
     const deletedIdsRef = useRef<Set<string>>(new Set());
+    // Campaign IDs whose rows have already been loaded into `campaigns` state
+    const hydratedRowIdsRef = useRef<Set<string>>(new Set());
     // Debounced reorder persistence + last known Firestore positions
     const reorderTimeoutRef = useRef<NodeJS.Timeout | null>(null);
     const persistedPositionsRef = useRef<Map<string, number>>(new Map());
@@ -210,8 +215,10 @@ export function useCampaigns(): UseCampaignsReturn {
 
     const refreshCampaigns = useCallback(async (): Promise<string | null> => {
         if (!user) {
+            hydratedRowIdsRef.current.clear();
             setCampaigns([]);
             setActiveCampaignId(null);
+            setActiveCampaignLoading(false);
             setIsLocked(false);
             setLockedBy(null);
             setLoading(false);
@@ -226,7 +233,13 @@ export function useCampaigns(): UseCampaignsReturn {
                     .filter(c => typeof c.position === 'number')
                     .map(c => [c.id, c.position as number])
             );
-            setCampaigns(loadedCampaigns);
+
+            // Legacy campaigns already carry their rows on the parent doc.
+            for (const c of loadedCampaigns) {
+                if (c.rowsStorage !== 'subcollection') {
+                    hydratedRowIdsRef.current.add(c.id);
+                }
+            }
 
             // Open a campaign that has a tab: the one already open, else the one
             // you last had open, else the first. Archived campaigns have no tab,
@@ -237,6 +250,36 @@ export function useCampaigns(): UseCampaignsReturn {
             const chosen = hasTab(current)
                 ? current!
                 : (hasTab(readLastCampaign()) ? readLastCampaign()! : open[0]?.id ?? null);
+
+            // Hydrate the chosen campaign's subcollection rows before rendering it
+            // so the active tab never flashes an empty rows[] array.
+            let hydratedChosen: Campaign | null = null;
+            if (chosen) {
+                const chosenMeta = loadedCampaigns.find(c => c.id === chosen);
+                if (chosenMeta?.rowsStorage === 'subcollection') {
+                    hydratedChosen = await getCampaign(chosen).catch(err => {
+                        console.error('Failed to hydrate initial campaign rows:', err);
+                        return null;
+                    });
+                    if (hydratedChosen) {
+                        hydratedRowIdsRef.current.add(chosen);
+                    }
+                }
+            }
+
+            setCampaigns(prev => {
+                const prevById = new Map(prev.map(c => [c.id, c]));
+                return loadedCampaigns.map(c => {
+                    if (hydratedChosen && c.id === hydratedChosen.id) return hydratedChosen;
+                    // Preserve already-hydrated rows for migrated tabs across background refreshes
+                    if (c.rowsStorage === 'subcollection' && hydratedRowIdsRef.current.has(c.id)) {
+                        const existing = prevById.get(c.id);
+                        if (existing) return { ...c, rows: existing.rows };
+                    }
+                    return c;
+                });
+            });
+
             setActiveCampaignId(chosen);
             activeCampaignIdRef.current = chosen;
             return chosen;
@@ -304,20 +347,29 @@ export function useCampaigns(): UseCampaignsReturn {
     const selectCampaign = useCallback(async (id: string) => {
         if (id === activeCampaignIdRef.current) return;
         const session = ++lockSessionRef.current;
+        const needsHydration = !hydratedRowIdsRef.current.has(id);
         activeCampaignIdRef.current = id;
         setActiveCampaignId(id);
-        await releaseCurrentLock(false);
-        if (session !== lockSessionRef.current) return;
-        markOpened(id);
-        const [fresh] = await Promise.all([
-            getCampaign(id).catch(err => {
-                console.error('Failed to refresh selected campaign:', err);
-                return null;
-            }),
-            tryAcquireLock(id, session),
-        ]);
-        if (fresh && session === lockSessionRef.current && !pendingQueueRef.current.has(id)) {
-            setCampaigns(prev => prev.map(c => (c.id === id ? fresh : c)));
+        setActiveCampaignLoading(needsHydration);
+        try {
+            await releaseCurrentLock(false);
+            if (session !== lockSessionRef.current) return;
+            markOpened(id);
+            const [fresh] = await Promise.all([
+                getCampaign(id).catch(err => {
+                    console.error('Failed to refresh selected campaign:', err);
+                    return null;
+                }),
+                tryAcquireLock(id, session),
+            ]);
+            if (fresh && session === lockSessionRef.current && !pendingQueueRef.current.has(id)) {
+                hydratedRowIdsRef.current.add(id);
+                setCampaigns(prev => prev.map(c => (c.id === id ? fresh : c)));
+            }
+        } finally {
+            if (session === lockSessionRef.current) {
+                setActiveCampaignLoading(false);
+            }
         }
     }, [releaseCurrentLock, tryAcquireLock, markOpened]);
 
@@ -335,9 +387,11 @@ export function useCampaigns(): UseCampaignsReturn {
             const campaignName = name || `Campaign ${campaigns.length + 1}`;
             const newCampaign = await createCampaign(user.uid, campaignName);
 
+            hydratedRowIdsRef.current.add(newCampaign.id);
             setCampaigns(prev => [newCampaign, ...prev]);
             setActiveCampaignId(newCampaign.id);
             activeCampaignIdRef.current = newCampaign.id;
+            setActiveCampaignLoading(false);
             rememberCampaign(newCampaign.id);
 
             await tryAcquireLock(newCampaign.id);
@@ -364,19 +418,31 @@ export function useCampaigns(): UseCampaignsReturn {
 
             // If closing active campaign, release lock and switch
             if (id === activeCampaignId) {
-                await releaseCurrentLock();
+                const session = ++lockSessionRef.current;
+                await releaseCurrentLock(false);
                 const remaining = activeCampaigns.filter(c => c.id !== id);
                 const nextId = remaining[0]?.id || null;
                 setActiveCampaignId(nextId);
                 activeCampaignIdRef.current = nextId;
                 if (nextId) {
+                    const needsHydration = !hydratedRowIdsRef.current.has(nextId);
+                    if (needsHydration) setActiveCampaignLoading(true);
                     markOpened(nextId);
-                    await tryAcquireLock(nextId);
+                    const [fresh] = await Promise.all([
+                        getCampaign(nextId).catch(() => null),
+                        tryAcquireLock(nextId, session),
+                    ]);
+                    if (fresh && session === lockSessionRef.current) {
+                        hydratedRowIdsRef.current.add(nextId);
+                        setCampaigns(prev => prev.map(c => (c.id === nextId ? fresh : c)));
+                    }
+                    if (session === lockSessionRef.current) setActiveCampaignLoading(false);
                 }
             }
 
             // Delete from Firestore, and drop any save still queued for it
             deletedIdsRef.current.add(id);
+            hydratedRowIdsRef.current.delete(id);
             pendingQueueRef.current.delete(id);
             await deleteCampaignInFirestore(id);
 
@@ -452,7 +518,20 @@ export function useCampaigns(): UseCampaignsReturn {
                         setSaving(true);
                         await updateCampaignInFirestore(id, batch);
                         setCampaigns(prev =>
-                            prev.map(c => (c.id === id ? { ...c, ...batch, updatedAt: new Date() } : c))
+                            prev.map(c => {
+                                if (c.id !== id) return c;
+                                const nextRows = batch.rows ?? c.rows;
+                                return {
+                                    ...c,
+                                    ...batch,
+                                    ...(batch.rows !== undefined ? {
+                                        rowsStorage: 'subcollection' as const,
+                                        rowCount: nextRows.length,
+                                        publishedRowCount: nextRows.filter(r => r.lastPublishedAt).length,
+                                    } : {}),
+                                    updatedAt: new Date(),
+                                };
+                            })
                         );
                     } catch (err) {
                         const code = (err as { code?: string } | null)?.code;
@@ -530,14 +609,25 @@ export function useCampaigns(): UseCampaignsReturn {
 
             // If archiving active campaign, release lock and switch to another
             if (id === activeCampaignId) {
-                await releaseCurrentLock();
+                const session = ++lockSessionRef.current;
+                await releaseCurrentLock(false);
                 const remaining = activeCampaigns.filter(c => c.id !== id);
                 const nextId = remaining[0]?.id || null;
                 setActiveCampaignId(nextId);
                 activeCampaignIdRef.current = nextId;
                 if (nextId) {
+                    const needsHydration = !hydratedRowIdsRef.current.has(nextId);
+                    if (needsHydration) setActiveCampaignLoading(true);
                     markOpened(nextId);
-                    await tryAcquireLock(nextId);
+                    const [fresh] = await Promise.all([
+                        getCampaign(nextId).catch(() => null),
+                        tryAcquireLock(nextId, session),
+                    ]);
+                    if (fresh && session === lockSessionRef.current) {
+                        hydratedRowIdsRef.current.add(nextId);
+                        setCampaigns(prev => prev.map(c => (c.id === nextId ? fresh : c)));
+                    }
+                    if (session === lockSessionRef.current) setActiveCampaignLoading(false);
                 }
             }
 
@@ -593,6 +683,7 @@ export function useCampaigns(): UseCampaignsReturn {
         activeCampaign,
         activeCampaignId,
         loading,
+        activeCampaignLoading,
         saving,
         error,
         isLocked,

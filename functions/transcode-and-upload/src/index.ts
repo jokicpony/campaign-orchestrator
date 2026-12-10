@@ -16,13 +16,16 @@ const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const GRAPH_API_VERSION = 'v25.0';
 const GRAPH_API_BASE = `https://graph.facebook.com/${GRAPH_API_VERSION}`;
 
-// Gen2 Cloud Run /tmp is RAM-backed against the 2 GiB instance limit.
-// Cap downloads to leave headroom for FFmpeg + the transcoded output.
-const MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024; // 1 GiB
-const MAX_CHUNK_BYTES = 100 * 1024 * 1024; // 100 MiB safety ceiling per Meta chunk
+// Gen2 Cloud Run /tmp is RAM-backed against the 4 GiB instance limit.
+// Cap both source download and FFmpeg output to leave headroom for Node + x264.
+const MAX_DOWNLOAD_BYTES = 750 * 1024 * 1024; // 750 MiB
+const MAX_OUTPUT_BYTES = 1024 * 1024 * 1024;  // 1 GiB
+const MAX_DURATION_SECONDS = 1800;            // 30 min max ad video duration
+const MAX_CHUNK_BYTES = 100 * 1024 * 1024;    // 100 MiB safety ceiling per Meta chunk
 const MAX_UPLOAD_CHUNKS = 500;
 const FFMPEG_TIMEOUT_MS = 420_000; // 7 min (within 540 s function timeout)
 const STDERR_MAX_CHARS = 8_000;
+const ALLOWED_VIDEO_EXTENSIONS = new Set(['mp4', 'mov', 'm4v', 'avi', 'webm', 'mkv', 'wmv']);
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -83,14 +86,18 @@ async function downloadFromDrive(
     driveFileId: string,
     googleAccessToken: string,
     destPath: string,
+    signal?: AbortSignal,
 ): Promise<number> {
     log('download', 'Starting Drive download', { driveFileId });
 
+    const fetchSignal = signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(180_000)])
+        : AbortSignal.timeout(180_000);
     const res = await fetch(
         `${DRIVE_API_BASE}/files/${driveFileId}?alt=media&supportsAllDrives=true`,
         {
             headers: { Authorization: `Bearer ${googleAccessToken}` },
-            signal: AbortSignal.timeout(180_000),
+            signal: fetchSignal,
         },
     );
 
@@ -136,14 +143,20 @@ async function downloadFromDrive(
  * edge & 1080 short edge (handles both landscape and 4K 9:16 vertical),
  * 8 Mbps cap, AAC audio, MP4 faststart.
  */
-function transcode(inputPath: string, outputPath: string): Promise<void> {
+function transcode(inputPath: string, outputPath: string, signal?: AbortSignal): Promise<void> {
     return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            reject(new Error('Transcode cancelled'));
+            return;
+        }
         log('transcode', 'Starting FFmpeg transcode', { inputPath, outputPath });
 
         const args = [
-            // Restrict FFmpeg to local files only — blocks playlist/container SSRF
-            '-protocol_whitelist', 'file,pipe',
+            // Restrict FFmpeg strictly to local files — blocks network/pipe SSRF
+            '-protocol_whitelist', 'file',
             '-i', inputPath,
+            '-t', String(MAX_DURATION_SECONDS),
+            '-fs', String(MAX_OUTPUT_BYTES),
             '-c:v', 'libx264',
             '-pix_fmt', 'yuv420p',
             '-preset', 'ultrafast',
@@ -159,15 +172,26 @@ function transcode(inputPath: string, outputPath: string): Promise<void> {
             outputPath,
         ];
 
-        const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+        // Isolate FFmpeg env so TRANSCODE_API_KEY and GCP metadata env vars are never inherited
+        const proc = spawn('ffmpeg', args, {
+            stdio: ['ignore', 'ignore', 'pipe'],
+            env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+        });
         let settled = false;
+        const onAbort = () => {
+            proc.kill('SIGKILL');
+            finish(new Error('Transcode cancelled (client disconnected)'));
+        };
         const finish = (err?: Error) => {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
+            signal?.removeEventListener('abort', onAbort);
             if (err) reject(err);
             else resolve();
         };
+
+        signal?.addEventListener('abort', onAbort, { once: true });
 
         const timer = setTimeout(() => {
             proc.kill('SIGKILL');
@@ -189,12 +213,13 @@ function transcode(inputPath: string, outputPath: string): Promise<void> {
                 finish();
             } else {
                 log('transcode', 'FFmpeg failed', { code, stderr: stderr.slice(-500) });
-                finish(new Error(`FFmpeg exited with code ${code}: ${stderr.slice(-200)}`));
+                finish(new Error(`Video transcoding failed (exit code ${code})`));
             }
         });
 
         proc.on('error', (err) => {
-            finish(new Error(`FFmpeg spawn error: ${err.message}`));
+            log('transcode', 'FFmpeg spawn error', { error: err.message });
+            finish(new Error('Video transcoding failed to start'));
         });
     });
 }
@@ -369,15 +394,20 @@ ff.http('transcodeAndUpload', async (req: Request, res: Response) => {
     const jobId = randomUUID().slice(0, 8);
     const inputPath = join(tmpdir(), `${jobId}-input${getExtension(fileName)}`);
     const outputPath = join(tmpdir(), `${jobId}-output.mp4`);
+    const abortController = new AbortController();
+    const onDisconnect = () => {
+        if (!res.writableEnded) abortController.abort();
+    };
+    req.on('close', onDisconnect);
 
     try {
         log('start', `Job ${jobId}: transcode-and-upload`, { driveFileId, fileName });
 
         // 1. Download from Drive
-        const originalSize = await downloadFromDrive(driveFileId, googleAccessToken, inputPath);
+        const originalSize = await downloadFromDrive(driveFileId, googleAccessToken, inputPath, abortController.signal);
 
         // 2. Transcode with FFmpeg
-        await transcode(inputPath, outputPath);
+        await transcode(inputPath, outputPath, abortController.signal);
 
         // Free RAM-backed /tmp immediately before uploading to Meta
         cleanup(inputPath);
@@ -419,14 +449,15 @@ ff.http('transcodeAndUpload', async (req: Request, res: Response) => {
         res.status(metaErr?.httpStatus ?? 500).json(response);
 
     } finally {
+        req.off('close', onDisconnect);
         cleanup(inputPath, outputPath);
     }
 });
 
 /**
- * Extract file extension from a filename, defaulting to .mp4.
+ * Extract an allowlisted video file extension from a filename, defaulting to .mp4.
  */
 function getExtension(fileName?: string): string {
     const ext = fileName?.split('.').pop()?.toLowerCase();
-    return fileName?.includes('.') && ext && /^[a-z0-9]{1,5}$/.test(ext) ? `.${ext}` : '.mp4';
+    return fileName?.includes('.') && ext && ALLOWED_VIDEO_EXTENSIONS.has(ext) ? `.${ext}` : '.mp4';
 }

@@ -90,7 +90,7 @@ export function aggregateTopCopy(ads: MetaTopPerformer[], filter?: string): TopC
                 clicks: a.clicks,
                 ctr: a.impressions > 0 ? (a.clicks / a.impressions) * 100 : 0,
                 roas: a.roasWeight > 0 ? a.roasSpend / a.roasWeight : undefined,
-                adNames: [...a.adNames],
+                adNames: [...a.adNames].slice(0, 10),
             });
         }
     }

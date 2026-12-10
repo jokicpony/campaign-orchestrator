@@ -141,79 +141,102 @@ async function fetchThumbnailAsDataUrl(thumbnailLink: string): Promise<string | 
 export async function loadFolderAssets(
     accessToken: string,
     folderId: string,
-    onProgress?: (loaded: number, total: number) => void
+    onProgress?: (loaded: number, total: number) => void,
+    signal?: AbortSignal,
+    onAssetCached?: (driveFileId: string, permanentThumbnailUrl: string) => void,
 ): Promise<Asset[]> {
     // First, collect all file metadata
     const files: DriveFile[] = [];
     let pageToken: string | undefined;
 
     do {
+        if (signal?.aborted) return [];
         const response = await listFolderContents(accessToken, folderId, pageToken);
         files.push(...response.files);
         pageToken = response.nextPageToken;
     } while (pageToken);
 
+    if (signal?.aborted) return [];
+
     // Import thumbnail cache lazily to avoid circular deps
     const { getOrCreateThumbnail, getCachedThumbnailUrl } = await import('@/lib/firebase/thumbnailCache');
 
-    // Now, convert to assets and resolve thumbnails
-    const assets: Asset[] = [];
-    const uncachedAssets: { asset: Asset; file: DriveFile }[] = [];
+    // Resolve cached Storage URLs and Drive thumbnails with bounded concurrency
+    const RESOLVE_CONCURRENCY = 8;
+    const assets: Asset[] = new Array(files.length);
+    const uncachedAssets: { fileId: string; type: Asset['type'] }[] = [];
+    let completed = 0;
+    let nextIndex = 0;
 
-    for (let i = 0; i < files.length; i++) {
-        const file = files[i];
-        const asset = driveFileToAsset(file);
+    const worker = async () => {
+        for (;;) {
+            if (signal?.aborted) return;
+            const idx = nextIndex++;
+            if (idx >= files.length) return;
+            const file = files[idx];
+            const asset = driveFileToAsset(file);
 
-        // Check Firebase Storage cache first (fast — just a URL lookup)
-        if (file.id) {
-            const permanentUrl = await getCachedThumbnailUrl(file.id);
-            if (permanentUrl) {
-                asset.permanentThumbnailUrl = permanentUrl;
-                // Skip slow Drive thumbnail fetch — we have a permanent one
-                assets.push(asset);
-                onProgress?.(i + 1, files.length);
-                continue;
+            // Check Firebase Storage cache first (fast — just a URL lookup)
+            if (file.id) {
+                const permanentUrl = await getCachedThumbnailUrl(file.id);
+                if (signal?.aborted) return;
+                if (permanentUrl) {
+                    asset.permanentThumbnailUrl = permanentUrl;
+                    assets[idx] = asset;
+                    completed++;
+                    onProgress?.(completed, files.length);
+                    continue;
+                }
             }
-        }
 
-        // Not cached — fetch Drive thumbnail for immediate display
-        if (file.thumbnailLink) {
-            if (i > 0) {
-                await new Promise(r => setTimeout(r, 100));
+            // Not cached — fetch Drive thumbnail for immediate display
+            if (file.thumbnailLink) {
+                asset.cachedThumbnail = await fetchThumbnailAsDataUrl(file.thumbnailLink) || undefined;
+                if (signal?.aborted) return;
             }
-            asset.cachedThumbnail = await fetchThumbnailAsDataUrl(file.thumbnailLink) || undefined;
+
+            assets[idx] = asset;
+            if (file.id) {
+                uncachedAssets.push({ fileId: file.id, type: asset.type });
+            }
+            completed++;
+            onProgress?.(completed, files.length);
         }
+    };
 
-        assets.push(asset);
-        uncachedAssets.push({ asset, file });
-        onProgress?.(i + 1, files.length);
-    }
+    await Promise.all(
+        Array.from({ length: Math.min(RESOLVE_CONCURRENCY, files.length) }, () => worker())
+    );
 
-    // Background: cache uncached thumbnails to Firebase Storage
-    // This runs after the assets are returned, so UI loads fast
+    if (signal?.aborted) return [];
+
+    // Background: cache uncached thumbnails to Firebase Storage.
+    // Aborts cleanly if the caller unmounts or switches campaigns, and notifies
+    // via callback instead of mutating returned Asset objects in place.
     if (uncachedAssets.length > 0) {
         (async () => {
-            for (const { asset, file } of uncachedAssets) {
-                if (!file.id) continue;
+            for (const { fileId, type } of uncachedAssets) {
+                if (signal?.aborted) return;
                 try {
                     const permanentUrl = await getOrCreateThumbnail(
-                        file.id,
+                        fileId,
                         accessToken,
-                        asset.type
+                        type
                     );
-                    if (permanentUrl) {
-                        asset.permanentThumbnailUrl = permanentUrl;
+                    if (permanentUrl && !signal?.aborted) {
+                        onAssetCached?.(fileId, permanentUrl);
                     }
                 } catch (err) {
-                    logger.warn('drive', `Background thumbnail cache failed`, { fileId: file.id, error: String(err) });
+                    logger.warn('drive', `Background thumbnail cache failed`, { fileId, error: String(err) });
                 }
+                if (signal?.aborted) return;
                 // 200ms stagger to avoid overwhelming the server
                 await new Promise(r => setTimeout(r, 200));
             }
         })();
     }
 
-    return assets;
+    return assets.filter(Boolean);
 }
 
 // Custom error types for better error handling

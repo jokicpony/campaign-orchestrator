@@ -105,11 +105,11 @@ export function ReviewMode({ campaign, onUpdateRow, onUpdateRows, globalSettings
     }).length;
     const pendingCount = totalRows - reviewedCount;
 
-    // Get reviewed rows for selection
+    // Get reviewed rows for selection — only approved rows may be selected for publishing
     const reviewedRows = useMemo(() => rows.filter(r => r.reviewStatus === 'reviewed'), [rows]);
     const selectedAds = useMemo(() =>
-        rows.filter(r => selectedRowIds.has(r.id)),
-        [rows, selectedRowIds]
+        reviewedRows.filter(r => selectedRowIds.has(r.id)),
+        [reviewedRows, selectedRowIds]
     );
 
     // Selection handlers
@@ -205,6 +205,14 @@ export function ReviewMode({ campaign, onUpdateRow, onUpdateRows, globalSettings
     // Auto-advance cleanly to the actual next ad after approving
     const handleUpdateRow = useCallback((rowId: string, updates: Partial<AdRow>) => {
         onUpdateRow(rowId, updates);
+        if (updates.reviewStatus && updates.reviewStatus !== 'reviewed') {
+            setSelectedRowIds(prev => {
+                if (!prev.has(rowId)) return prev;
+                const next = new Set(prev);
+                next.delete(rowId);
+                return next;
+            });
+        }
         if (updates.reviewStatus === 'reviewed' && safeIndex < totalRows - 1) {
             cancelAdvance();
             advanceTimerRef.current = setTimeout(() => {

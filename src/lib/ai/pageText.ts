@@ -53,12 +53,143 @@ function offerPrices(offers: JsonValue | undefined): { price: number; currency: 
 }
 
 /**
+ * Extract the inner text of the first matching <tag ...>...</tag> block in linear time.
+ */
+function extractTagInner(html: string, lower: string, tag: string, lastClose = false): string | undefined {
+    const openNeedle = `<${tag}`;
+    let pos = 0;
+    while (pos < lower.length) {
+        const start = lower.indexOf(openNeedle, pos);
+        if (start === -1) return undefined;
+        const nextChar = lower[start + openNeedle.length];
+        if (nextChar !== '>' && nextChar !== ' ' && nextChar !== '\t' && nextChar !== '\n' && nextChar !== '\r' && nextChar !== '/') {
+            pos = start + openNeedle.length;
+            continue;
+        }
+        const openEnd = lower.indexOf('>', start + openNeedle.length);
+        if (openEnd === -1) return undefined;
+        const closeNeedle = `</${tag}>`;
+        const closeIdx = lastClose
+            ? lower.lastIndexOf(closeNeedle)
+            : lower.indexOf(closeNeedle, openEnd + 1);
+        if (closeIdx === -1 || closeIdx <= openEnd) return undefined;
+        return html.slice(openEnd + 1, closeIdx);
+    }
+    return undefined;
+}
+
+/**
+ * Extract JSON-LD <script type="application/ld+json"> bodies in linear O(N) time
+ * without regex backtracking on malformed/unclosed script tags.
+ */
+function extractJsonLdScripts(html: string, lower: string): string[] {
+    const bodies: string[] = [];
+    let pos = 0;
+    while (pos < lower.length) {
+        const start = lower.indexOf('<script', pos);
+        if (start === -1) break;
+        const nextChar = lower[start + 7];
+        if (nextChar !== '>' && nextChar !== ' ' && nextChar !== '\t' && nextChar !== '\n' && nextChar !== '\r') {
+            pos = start + 7;
+            continue;
+        }
+        const openEnd = lower.indexOf('>', start + 7);
+        if (openEnd === -1) break;
+        const closeIdx = lower.indexOf('</script>', openEnd + 1);
+        if (closeIdx === -1) break;
+        const openTag = lower.slice(start, openEnd + 1);
+        if (openTag.includes('application/ld+json')) {
+            bodies.push(html.slice(openEnd + 1, closeIdx));
+        }
+        pos = closeIdx + 9;
+    }
+    return bodies;
+}
+
+const STRIP_ALWAYS_TAGS = new Set([
+    'script', 'style', 'noscript', 'svg', 'template', 'iframe', 'head',
+    'nav', 'footer', 'header', 'aside', 'dialog', 'cart-drawer',
+]);
+const CHROME_FORM_ACTION_RE = /action=["'][^"']*\/(cart|search|localization|contact|account)/i;
+
+/**
+ * Single-pass linear O(N) stripper for HTML comments and non-content tag blocks.
+ * Immune to ReDoS on large or unclosed tags.
+ */
+function stripNonContentBlocks(html: string): string {
+    const lower = html.toLowerCase();
+    const out: string[] = [];
+    // If a closing </tag> doesn't exist anywhere ahead, remember it so repeated
+    // unclosed <tag> tokens never rescan to EOF (prevents O(N^2) on malformed HTML).
+    const missingCloseTag = new Set<string>();
+    let cursor = 0;
+    let i = 0;
+    const len = html.length;
+
+    while (i < len) {
+        const lt = lower.indexOf('<', i);
+        if (lt === -1) break;
+
+        // HTML comments <!-- ... -->
+        if (lower.startsWith('<!--', lt)) {
+            const endComment = lower.indexOf('-->', lt + 4);
+            out.push(html.slice(cursor, lt), ' ');
+            if (endComment === -1) {
+                cursor = len;
+                break;
+            }
+            cursor = endComment + 3;
+            i = cursor;
+            continue;
+        }
+
+        // Parse ASCII tag name after '<'
+        let nameEnd = lt + 1;
+        while (nameEnd < len) {
+            const ch = lower.charCodeAt(nameEnd);
+            const isTagChar = (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch === 45; // a-z, 0-9, '-'
+            if (!isTagChar) break;
+            nameEnd++;
+        }
+        const tagName = lower.slice(lt + 1, nameEnd);
+        const boundary = lower[nameEnd];
+        const validBoundary = boundary === '>' || boundary === ' ' || boundary === '\t' || boundary === '\n' || boundary === '\r' || boundary === '/';
+
+        if (validBoundary && (STRIP_ALWAYS_TAGS.has(tagName) || tagName === 'form')) {
+            const openEnd = lower.indexOf('>', nameEnd);
+            if (openEnd === -1) break;
+            const shouldStrip = tagName !== 'form' || CHROME_FORM_ACTION_RE.test(lower.slice(lt, openEnd + 1));
+            if (shouldStrip) {
+                const closeNeedle = `</${tagName}>`;
+                let closeIdx = -1;
+                if (!missingCloseTag.has(tagName)) {
+                    closeIdx = lower.indexOf(closeNeedle, openEnd + 1);
+                    if (closeIdx === -1) missingCloseTag.add(tagName);
+                }
+                out.push(html.slice(cursor, lt), ' ');
+                // If the closing tag is missing, skip only the opening tag so malformed HTML stays O(N)
+                cursor = closeIdx !== -1 ? closeIdx + closeNeedle.length : openEnd + 1;
+                i = cursor;
+                continue;
+            }
+            i = openEnd + 1;
+            continue;
+        }
+
+        i = lt + 1;
+    }
+
+    if (cursor < len) out.push(html.slice(cursor));
+    return out.join('');
+}
+
+/**
  * Product facts from JSON-LD: name, description, price, options, rating.
  * Shopify emits a ProductGroup whose variants carry the offers.
  */
-function productFacts(html: string): string[] {
+function productFacts(html: string, lower: string): string[] {
     const facts: string[] = [];
-    const scripts = html.match(/<script[^>]+type=["']application\/ld\+json["'][^>]*>[\s\S]*?<\/script>/gi) ?? [];
+    const scripts = extractJsonLdScripts(html, lower);
     const visit = (node: JsonValue) => {
         if (!node || typeof node !== 'object') return;
         if (Array.isArray(node)) { node.forEach(visit); return; }
@@ -89,8 +220,7 @@ function productFacts(html: string): string[] {
         }
         if (node['@graph']) visit(node['@graph']);
     };
-    for (const script of scripts) {
-        const body = script.replace(/^<script[^>]*>/i, '').replace(/<\/script>$/i, '');
+    for (const body of scripts) {
         try { visit(JSON.parse(body) as JsonValue); } catch { /* malformed JSON-LD is common */ }
     }
     return [...new Set(facts)];
@@ -100,27 +230,34 @@ function productFacts(html: string): string[] {
 const UI_LINE = /^(skip to (main )?content|menu|search|close|clear|zoom|previous|next|login|log in|sign in|account|cart|\d+ items?|your cart is empty|continue shopping|add to cart.*|buy it now|quantity:?|share|×|go to (item|slide) \d+|slide \d+( of \d+)?|(read|view|show|learn) more|click hotspots.*|@[\w.]+)$/i;
 
 export function htmlToPageText(html: string, limit: number): { title: string; text: string } {
-    const title = clean(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] ?? '') || metaContent(html, 'og:title');
+    const lower = html.toLowerCase();
+    const title = clean(extractTagInner(html, lower, 'title') ?? '') || metaContent(html, 'og:title');
     const description = metaContent(html, 'description') || metaContent(html, 'og:description');
-    const facts = productFacts(html);
+    const facts = productFacts(html, lower);
     const factText = facts.join('\n');
 
     // Prefer <main> when it has content: it leaves out the store's header, menus and cart drawer.
-    const main = html.match(/<main(?=[\s>])[^>]*>([\s\S]*)<\/main>/i)?.[1];
-    const body = ((main?.trim() ? main : undefined) ?? html.match(/<body[^>]*>([\s\S]*)<\/body>/i)?.[1] ?? html)
-        .replace(/<(script|style|noscript|svg|template|iframe|head)[^>]*>[\s\S]*?<\/\1>/gi, ' ')
-        .replace(/<!--[\s\S]*?-->/g, ' ')
-        .replace(/<(nav|footer|header|aside|dialog|cart-drawer)(?=[\s>])[^>]*>[\s\S]*?<\/\1>/gi, ' ')
-        .replace(/<form[^>]+action=["'][^"']*\/(cart|search|localization|contact|account)[^>]*>[\s\S]*?<\/form>/gi, ' ')
+    const main = extractTagInner(html, lower, 'main', true);
+    const rootHtml = (main?.trim() ? main : undefined) ?? extractTagInner(html, lower, 'body', true) ?? html;
+    const body = stripNonContentBlocks(rootHtml)
         .replace(/<(br|\/p|\/div|\/li|\/h[1-6]|\/tr|\/section|\/article)[^>]*>/gi, '\n')
         .replace(/<[^>]+>/g, ' ');
-    const visible = clean(body)
-        .split('\n')
-        .map(l => l.trim())
-        .filter(l => l.length > 1 && !UI_LINE.test(l))
-        .filter((l, i, all) => all.indexOf(l) === i) // menus and badges repeat
-        .filter(l => !(l.length > 40 && factText.includes(l))) // already in the JSON-LD description
-        .join('\n');
+
+    const seenLines = new Set<string>();
+    const keptLines: string[] = [];
+    let keptLength = 0;
+    const stopLength = limit + 500;
+    for (const rawLine of clean(body).split('\n')) {
+        const line = rawLine.trim();
+        if (line.length <= 1 || UI_LINE.test(line)) continue;
+        if (seenLines.has(line)) continue;
+        if (line.length > 40 && factText.includes(line)) continue;
+        seenLines.add(line);
+        keptLines.push(line);
+        keptLength += line.length + 1;
+        if (keptLength >= stopLength) break;
+    }
+    const visible = keptLines.join('\n');
 
     const text = [description && `Summary: ${description}`, ...facts, visible].filter(Boolean).join('\n');
     // Cut at a line break so the last line isn't half a sentence.

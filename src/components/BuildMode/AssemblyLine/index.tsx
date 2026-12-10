@@ -19,7 +19,7 @@ interface AssemblyLineProps {
     // Drive assets (loaded at campaign level)
     cachedDriveAssets: Asset[];
     // Auto-add to Active Palette when dropping from historical
-    onAddToActive?: (item: CopyItem) => void;
+    onAddToActive?: (item: CopyItem) => CopyItem | void;
     // Current user's display name for comments
     userName?: string;
     // Global settings for naming conventions

@@ -281,6 +281,7 @@ assert.equal(windowStart('2026-11-02', 30), '2026-10-04');
 assert.equal(windowStart('2027-01-01', 1), '2027-01-01');
 assert.equal(usageDocId('2026-11-02', 'gemini-3.8-flash'), '2026-11-02_gemini-3.8-flash');
 assert.equal(usageDocId('2026-11-02', 'models/x y'), '2026-11-02_models_x_y');
+assert.equal(usageDocId('2026-11-02', 'gemini-3.8-flash', 'uid/123'), '2026-11-02_gemini-3.8-flash_uid_123');
 assert.deepEqual(
     sumTotals([{ calls: 1, inputTokens: 10, cachedTokens: 2, outputTokens: 5, costMicros: 7 }, undefined, { calls: 2, inputTokens: 1, cachedTokens: 0, outputTokens: 1, costMicros: 1 }]),
     { calls: 3, inputTokens: 11, cachedTokens: 2, outputTokens: 6, costMicros: 8 },
@@ -415,5 +416,16 @@ assert.deepEqual(fillCountsForMode(modeRow, 'primary_text'), { headlines: 0, pri
 assert.deepEqual(fillCountsForMode(modeRow, 'headline'), { headlines: 3, primaryTexts: 0 });
 assert.equal(combineDirection('Lead with the offer.', 'Mention code SAVE25.'), 'Lead with the offer. Mention code SAVE25.');
 assert.equal(combineDirection('', '  Short hooks only  '), 'Short hooks only');
+
+// HTML DoS regression: large input with thousands of unique lines and unclosed <script> tags stays O(N)
+const adversarialHtml = '<html><body>'
+    + '<script>unclosed'.repeat(5000)
+    + Array.from({ length: 15000 }, (_, i) => `<p>Unique product line ${i}</p>`).join('')
+    + '</body></html>';
+const t0 = performance.now();
+const adversarialResult = htmlToPageText(adversarialHtml, 6000);
+const elapsedMs = performance.now() - t0;
+assert.ok(elapsedMs < 500, `htmlToPageText took ${elapsedMs.toFixed(1)}ms on adversarial HTML (expected <500ms)`);
+assert.ok(adversarialResult.text.length > 0 && adversarialResult.text.length <= 6000);
 
 console.log('copywriter: all checks passed');

@@ -19,6 +19,9 @@ const COLLECTION = 'campaigns';
 const LOG_COLLECTION = 'campaignCleanup';
 /** A cap per run, so a bug can't empty the workspace in one go. */
 export const MAX_DELETES_PER_RUN = 25;
+/** Stop processing with headroom before Vercel's 60 s maxDuration so the completion record always writes. */
+const CLEANUP_BUDGET_MS = 45_000;
+const CLEANUP_CONCURRENCY = 5;
 
 interface CampaignSummary { id: string; name: string; lastActivity: string | null; archived: boolean }
 
@@ -63,6 +66,7 @@ function summary(doc: QueryDocumentSnapshot, dates: RetentionDates): CampaignSum
 }
 
 export async function runCampaignCleanup({ now = new Date(), delete: doDelete }: { now?: Date; delete: boolean }): Promise<CleanupResult> {
+    const deadline = Date.now() + CLEANUP_BUDGET_MS;
     const db = getServerFirestore();
     // Only the fields the rules need — rows can be large.
     const snap = await db.collection(COLLECTION)
@@ -71,34 +75,51 @@ export async function runCampaignCleanup({ now = new Date(), delete: doDelete }:
 
     const result: CleanupResult = { mode: doDelete ? 'delete' : 'dry-run', checked: snap.size, warned: [], deleted: [], due: [], failed: [] };
 
+    const tasks: Array<{ doc: QueryDocumentSnapshot; action: 'warn' | 'delete'; info: CampaignSummary }> = [];
     for (const doc of snap.docs) {
         const dates = datesOf(doc);
         const action = retentionAction(dates, now);
         if (action === 'keep') continue;
-        const info = summary(doc, dates);
-        try {
-            if (action === 'warn') {
-                // The warning shows in the app in both modes: it's the preview.
-                await doc.ref.update({ deletionWarnedAt: FieldValue.serverTimestamp() }, { lastUpdateTime: doc.updateTime });
-                result.warned.push(info);
-            } else if (!doDelete || result.deleted.length >= MAX_DELETES_PER_RUN) {
-                result.due.push(info);
-            } else {
-                await doc.ref.delete({ lastUpdateTime: doc.updateTime });
-                result.deleted.push(info);
-                logger.info('cleanup', 'Campaign deleted', { ...info });
-            }
-        } catch (err) {
-            // FAILED_PRECONDITION (9): someone opened or edited it since the read. Leave it.
-            const code = (err as { code?: unknown }).code;
-            if (code === 9) {
-                logger.info('cleanup', 'Campaign changed since the read; left alone', { id: info.id, name: info.name });
-                continue;
-            }
-            result.failed.push({ id: info.id, name: info.name, error: err instanceof Error ? err.message : String(err) });
-            logger.error('cleanup', 'Campaign cleanup step failed', { id: info.id, action, error: serializeError(err) });
-        }
+        tasks.push({ doc, action, info: summary(doc, dates) });
     }
+
+    let nextIdx = 0;
+    let deletesClaimed = 0;
+    const worker = async () => {
+        for (;;) {
+            if (Date.now() >= deadline) return;
+            const idx = nextIdx++;
+            if (idx >= tasks.length) return;
+            const { doc, action, info } = tasks[idx];
+            try {
+                if (action === 'warn') {
+                    // The warning shows in the app in both modes: it's the preview.
+                    await doc.ref.update({ deletionWarnedAt: FieldValue.serverTimestamp() }, { lastUpdateTime: doc.updateTime });
+                    result.warned.push(info);
+                } else if (!doDelete || deletesClaimed >= MAX_DELETES_PER_RUN) {
+                    result.due.push(info);
+                } else {
+                    deletesClaimed++;
+                    await doc.ref.delete({ lastUpdateTime: doc.updateTime });
+                    result.deleted.push(info);
+                    logger.info('cleanup', 'Campaign deleted', { ...info });
+                }
+            } catch (err) {
+                // FAILED_PRECONDITION (9): someone opened or edited it since the read. Leave it.
+                const code = (err as { code?: unknown }).code;
+                if (code === 9) {
+                    logger.info('cleanup', 'Campaign changed since the read; left alone', { id: info.id, name: info.name });
+                    continue;
+                }
+                result.failed.push({ id: info.id, name: info.name, error: err instanceof Error ? err.message : String(err) });
+                logger.error('cleanup', 'Campaign cleanup step failed', { id: info.id, action, error: serializeError(err) });
+            }
+        }
+    };
+
+    await Promise.all(
+        Array.from({ length: Math.min(CLEANUP_CONCURRENCY, tasks.length) }, () => worker())
+    );
 
     logger.info('cleanup', 'Campaign cleanup finished', {
         mode: result.mode,

@@ -49,4 +49,11 @@ const texts = summit.items.filter(i => i.type === 'primary_text');
 assert.deepEqual(texts.map(t => [t.text, t.spend]), [['Waterproof shell, two side pockets.', 605], ['Gift it.', 200]]); // 605 of 805 is 75%, so the next joins
 assert.deepEqual(summit.items.map(i => i.spend), [800, 605, 200]);                           // biggest spend first, both types
 
+// adNames is capped at 10 to prevent unbounded Firestore document bloat
+const manyAds = Array.from({ length: 25 }, (_, i) =>
+    ad({ adName: `Ad_${i}`, headline: 'Shared Winner', spend: 100, impressions: 1000, clicks: 10 }),
+);
+const capped = aggregateTopCopy(manyAds);
+assert.equal(capped.items[0].adNames.length, 10);
+
 console.log('top performers: all checks passed');

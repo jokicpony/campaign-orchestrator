@@ -13,6 +13,8 @@ interface AssetLibraryProps {
     onDriveFolderUrlChange: (url: string | null) => void;
     assets: Asset[];
     onAssetsLoaded: (assets: Asset[]) => void;
+    isLoading?: boolean;
+    onAssetThumbnailCached?: (driveFileId: string, permanentThumbnailUrl: string) => void;
 }
 
 /**
@@ -52,6 +54,8 @@ export function AssetLibrary({
     onDriveFolderUrlChange,
     assets,
     onAssetsLoaded,
+    isLoading: parentLoading = false,
+    onAssetThumbnailCached,
 }: AssetLibraryProps) {
     const { driveAccessToken, reconnectDrive } = useAuth();
 
@@ -60,6 +64,11 @@ export function AssetLibrary({
     const [loadProgress, setLoadProgress] = useState<{ loaded: number; total: number } | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [searchQuery, setSearchQuery] = useState('');
+    const loadAbortRef = useRef<AbortController | null>(null);
+
+    useEffect(() => () => {
+        loadAbortRef.current?.abort();
+    }, []);
 
     // Follow the campaign's saved folder when it changes (adjusting state
     // during render rather than in an effect, per react.dev)
@@ -83,6 +92,10 @@ export function AssetLibrary({
             return;
         }
 
+        loadAbortRef.current?.abort();
+        const controller = new AbortController();
+        loadAbortRef.current = controller;
+
         setLoading(true);
         setError(null);
 
@@ -90,12 +103,16 @@ export function AssetLibrary({
             const loadedAssets = await loadFolderAssets(
                 driveAccessToken,
                 extractedId,
-                (loaded, total) => setLoadProgress({ loaded, total })
+                (loaded, total) => setLoadProgress({ loaded, total }),
+                controller.signal,
+                onAssetThumbnailCached,
             );
+            if (controller.signal.aborted) return;
             setLoadProgress(null);
             onAssetsLoaded(loadedAssets);
             onDriveFolderUrlChange(inputValue);
         } catch (err) {
+            if (controller.signal.aborted) return;
             console.error('Drive folder load error:', err);
             if (err instanceof DriveAuthError) {
                 setError('Session expired. Please reconnect.');
@@ -107,36 +124,20 @@ export function AssetLibrary({
                 setError('Failed to load folder. Check the URL or ID.');
             }
         } finally {
-            setLoading(false);
+            if (!controller.signal.aborted) setLoading(false);
         }
-    }, [inputValue, driveAccessToken, onAssetsLoaded, onDriveFolderUrlChange]);
+    }, [inputValue, driveAccessToken, onAssetsLoaded, onDriveFolderUrlChange, onAssetThumbnailCached]);
 
     const handleReconnect = useCallback(async () => {
         try {
             await reconnectDrive();
             setError(null);
-            // Auto-load is handled by the useEffect when driveAccessToken becomes available
         } catch {
             setError('Failed to connect. Please try again.');
         }
     }, [reconnectDrive]);
 
-    // Auto-load when the token becomes available and there's a folder to load
-    // (a pending load, or the campaign's saved folder). Only once per folder
-    // and token: an empty or missing folder used to reload forever, because
-    // each failed load flipped `loading` back and re-ran this effect.
-    const autoLoadedFor = useRef<string | null>(null);
-    useEffect(() => {
-        if (!driveAccessToken || !inputValue.trim() || loading || assets.length > 0) return;
-        const key = `${driveAccessToken}|${inputValue.trim()}`;
-        if (autoLoadedFor.current === key) return;
-        // Small delay to ensure token is fully available (and to let typing settle)
-        const timer = setTimeout(() => {
-            autoLoadedFor.current = key;
-            handleLoadFolder();
-        }, 300);
-        return () => clearTimeout(timer);
-    }, [driveAccessToken, inputValue, loading, assets.length, handleLoadFolder]);
+    const effectiveLoading = loading || parentLoading;
 
     // Filter assets by search query
     const filteredAssets = assets.filter(asset =>
@@ -176,7 +177,7 @@ export function AssetLibrary({
                                     setInputValue(e.target.value);
                                     setError(null);
                                 }}
-                                onKeyDown={(e) => e.key === 'Enter' && !loading && handleLoadFolder()}
+                                onKeyDown={(e) => e.key === 'Enter' && !effectiveLoading && handleLoadFolder()}
                                 placeholder="Paste Google Drive folder URL..."
                                 className={`w-full pl-10 pr-4 py-2.5 text-sm bg-[var(--bg-primary)] border rounded-lg focus:outline-none transition-colors ${error
                                     ? 'border-red-500/50 focus:border-red-500'
@@ -199,10 +200,10 @@ export function AssetLibrary({
                         ) : (
                             <button
                                 onClick={handleLoadFolder}
-                                disabled={loading || !inputValue.trim()}
+                                disabled={effectiveLoading || !inputValue.trim()}
                                 className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-white text-sm font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                             >
-                                {loading ? (
+                                {effectiveLoading ? (
                                     <>
                                         <Loader2 className="w-4 h-4 animate-spin" />
                                         {loadProgress
@@ -224,7 +225,7 @@ export function AssetLibrary({
                         )}
 
                         {/* Status badge */}
-                        {hasAssets && !loading && (
+                        {hasAssets && !effectiveLoading && (
                             <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-emerald-500/15 border border-emerald-500/30">
                                 <Check className="w-4 h-4 text-emerald-400" />
                                 <span className="text-sm font-medium text-emerald-400">{assets.length} assets</span>
@@ -309,11 +310,33 @@ export function AssetLibrary({
     );
 }
 
-/** Asset card with hover-to-preview for videos */
+/** Asset card with debounced hover-to-preview for videos */
 function VideoHoverCard({ asset, driveAccessToken }: { asset: Asset; driveAccessToken: string | null }) {
     const [isHovering, setIsHovering] = useState(false);
+    const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const isVideo = asset.type === 'video';
     const canPreview = isVideo && !!asset.driveFileId && !!driveAccessToken;
+
+    useEffect(() => () => {
+        if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
+    }, []);
+
+    const handleMouseEnter = () => {
+        if (!canPreview) return;
+        if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current);
+        hoverTimerRef.current = setTimeout(() => {
+            hoverTimerRef.current = null;
+            setIsHovering(true);
+        }, 300);
+    };
+
+    const handleMouseLeave = () => {
+        if (hoverTimerRef.current) {
+            clearTimeout(hoverTimerRef.current);
+            hoverTimerRef.current = null;
+        }
+        setIsHovering(false);
+    };
 
     return (
         <motion.div
@@ -321,13 +344,14 @@ function VideoHoverCard({ asset, driveAccessToken }: { asset: Asset; driveAccess
             initial={{ opacity: 0, scale: 0.9 }}
             animate={{ opacity: 1, scale: 1 }}
             className="group relative aspect-square rounded-lg overflow-hidden bg-[var(--bg-tertiary)] border border-[var(--border-primary)] hover:border-amber-500/50 transition-colors cursor-pointer"
-            onMouseEnter={() => canPreview && setIsHovering(true)}
-            onMouseLeave={() => setIsHovering(false)}
+            onMouseEnter={handleMouseEnter}
+            onMouseLeave={handleMouseLeave}
         >
             {/* Video preview on hover */}
             {isHovering && canPreview ? (
                 <video
                     src={`/api/video-proxy?fileId=${asset.driveFileId}`}
+                    preload="metadata"
                     autoPlay
                     muted
                     playsInline

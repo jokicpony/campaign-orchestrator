@@ -44,6 +44,8 @@ interface CopywriterPanelProps {
     /** The team's ad types, offered when the ad has none yet (Fill needs one). */
     adTypes: AdTypeConfig[];
     onSetAdType: (rowId: string, type: AdType) => void;
+    /** Synchronous read of latest rows so sequential Fill All sees copy just placed in prior ads. */
+    getLatestRows?: () => AdRow[];
 }
 
 export interface CopywriterHandle {
@@ -142,6 +144,7 @@ export const CopywriterPanel = forwardRef<CopywriterHandle, CopywriterPanelProps
     onFill,
     adTypes,
     onSetAdType,
+    getLatestRows,
 }, ref) {
     const [contextOpen, setContextOpen] = useState(false);
     const [outputMode, setOutputMode] = useState<CopyOutputMode>('both');
@@ -154,7 +157,9 @@ export const CopywriterPanel = forwardRef<CopywriterHandle, CopywriterPanelProps
     const [cleared, setCleared] = useState<{ entries: Entry[]; turns: CopyTurn[] } | null>(null);
     const [entries, setEntries] = useState<Entry[]>(() => restoredEntries(campaignId));
     const [turns, setTurns] = useState<CopyTurn[]>(() => sessions.get(campaignId)?.turns ?? []);
-    useEffect(() => { sessions.set(campaignId, { entries, turns }); }, [campaignId, entries, turns]);
+    useEffect(() => {
+        sessions.set(campaignId, { entries: entries.slice(-20), turns });
+    }, [campaignId, entries, turns]);
     const [showPromptFor, setShowPromptFor] = useState<string | null>(null);
 
     const [batchItems, setBatchItems] = useState<BatchItem[] | null>(null);
@@ -167,6 +172,8 @@ export const CopywriterPanel = forwardRef<CopywriterHandle, CopywriterPanelProps
     const rowsRef = useRef(rows);
     const pagesRef = useRef(brief.contextPages ?? []);
     const turnsRef = useRef(turns);
+    const getLatestRowsRef = useRef(getLatestRows);
+    useLayoutEffect(() => { getLatestRowsRef.current = getLatestRows; }, [getLatestRows]);
     useLayoutEffect(() => { rowsRef.current = rows; }, [rows]);
     useLayoutEffect(() => { pagesRef.current = brief.contextPages ?? []; }, [brief.contextPages]);
     useLayoutEffect(() => { turnsRef.current = turns; }, [turns]);
@@ -296,8 +303,8 @@ export const CopywriterPanel = forwardRef<CopywriterHandle, CopywriterPanelProps
         const linkPages = links
             .map(l => knownPages.find(p => normalizePageUrl(p.url) === normalizePageUrl(l)))
             .filter((p): p is CopyContextPage => !!p && !!p.text);
-        // Use latest rowsRef so sequential Fill All sees copy placed into earlier ads as teamPicks
-        const latestRows = rowsRef.current;
+        // Use latest synchronous rows so sequential Fill All sees copy placed into earlier ads as teamPicks
+        const latestRows = getLatestRowsRef.current ? getLatestRowsRef.current() : rowsRef.current;
         const freshIndex = latestRows.findIndex(r => r.id === targetR.id);
         const freshRow = freshIndex >= 0 ? latestRows[freshIndex] : targetR;
         const rowCtx = {
@@ -477,7 +484,7 @@ export const CopywriterPanel = forwardRef<CopywriterHandle, CopywriterPanelProps
                     setBatchItems(prev => prev?.map(b => b.status === 'queued' ? { ...b, status: 'stopped' } : b) ?? null);
                     break;
                 }
-                const freshRows = rowsRef.current;
+                const freshRows = getLatestRowsRef.current ? getLatestRowsRef.current() : rowsRef.current;
                 const freshIdx = freshRows.findIndex(r => r.id === item.rowId);
                 if (freshIdx === -1) continue;
                 const freshRow = freshRows[freshIdx];
@@ -912,6 +919,7 @@ export const CopywriterPanel = forwardRef<CopywriterHandle, CopywriterPanelProps
                 ) : (
                     <>
                         <EntryView
+                            key={latestEntry.id}
                             entry={latestEntry}
                             target={target}
                             showPrompt={showPromptFor === latestEntry.id}

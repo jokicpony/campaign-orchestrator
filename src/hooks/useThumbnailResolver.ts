@@ -50,18 +50,28 @@ export function useThumbnailResolver(
 
         let cancelled = false;
         (async () => {
-            const entries = await Promise.all(
-                [...missingIds].map(async (driveFileId) => {
+            const ids = [...missingIds];
+            const RESOLVE_CONCURRENCY = 8;
+            const resolved: Record<string, string> = {};
+            let nextIdx = 0;
+
+            const worker = async () => {
+                for (;;) {
+                    if (cancelled) return;
+                    const idx = nextIdx++;
+                    if (idx >= ids.length) return;
+                    const driveFileId = ids[idx];
                     const url = await getCachedThumbnailUrl(driveFileId);
-                    return url ? ([driveFileId, url] as const) : null;
-                })
+                    if (cancelled) return;
+                    if (url) resolved[driveFileId] = url;
+                }
+            };
+
+            await Promise.all(
+                Array.from({ length: Math.min(RESOLVE_CONCURRENCY, ids.length) }, () => worker())
             );
             if (cancelled) return;
             resolvedCampaignId.current = campaignId;
-            const resolved: Record<string, string> = {};
-            for (const entry of entries) {
-                if (entry) resolved[entry[0]] = entry[1];
-            }
             if (Object.keys(resolved).length > 0) {
                 onResolvedRef.current(campaignId, resolved);
             }

@@ -84,6 +84,9 @@ async function graphFetch<T>(
         url = `${GRAPH_API_BASE}${endpoint}`;
     }
 
+    const signal = options?.signal
+        ? AbortSignal.any([options.signal, AbortSignal.timeout(30_000)])
+        : AbortSignal.timeout(30_000);
     const response = await fetch(url, {
         ...options,
         headers: {
@@ -91,7 +94,7 @@ async function graphFetch<T>(
             Authorization: `Bearer ${accessToken}`,
             ...options?.headers,
         },
-        signal: options?.signal ?? AbortSignal.timeout(30_000),
+        signal,
     });
 
     const data = await response.json().catch(() => null);
@@ -208,7 +211,8 @@ export async function getAdAccounts(
  */
 export async function getTopPerformingAds(
     accessToken: string,
-    options: TopPerformersOptions
+    options: TopPerformersOptions,
+    signal?: AbortSignal,
 ): Promise<MetaAdInsight[]> {
     const { adAccountId, datePreset = 'last_90d', limit = 50, sortBy = 'spend' } = options;
 
@@ -260,7 +264,8 @@ export async function getTopPerformingAds(
 
     const response = await graphFetch<InsightsResponse>(
         `/${adAccountId}/insights?${params.toString()}`,
-        accessToken
+        accessToken,
+        signal ? { signal } : undefined,
     );
 
     return response.data.map((insight) => ({
@@ -317,6 +322,7 @@ async function getInsightsWithAssetBreakdown(
     nameFilter?: { field: NameFilterField; value: string },
     /** Throw instead of returning [] (so a filtered read can fall back). */
     rethrow = false,
+    signal?: AbortSignal,
 ): Promise<AssetBreakdownInsight[]> {
     const buildParams = (includeRoas: boolean) => new URLSearchParams({
         level: 'ad',
@@ -360,18 +366,20 @@ async function getInsightsWithAssetBreakdown(
         try {
             response = await graphFetch<BreakdownResponse>(
                 `/${adAccountId}/insights?${buildParams(true).toString()}`,
-                accessToken
+                accessToken,
+                signal ? { signal } : undefined,
             );
         } catch (err) {
-            // Never swallow token expiry or rate limits; only retry without
+            // Never swallow token expiry, rate limits, or request aborts; only retry without
             // purchase_roas if Meta rejects that field on asset breakdowns (code 100).
-            if (isMetaTokenError(err) || (err instanceof MetaGraphError && isMetaRateLimit(err.code))) {
+            if (signal?.aborted || isMetaTokenError(err) || (err instanceof MetaGraphError && isMetaRateLimit(err.code))) {
                 throw err;
             }
             if (err instanceof MetaGraphError && err.code === 100 && /purchase_roas/i.test(err.message)) {
                 response = await graphFetch<BreakdownResponse>(
                     `/${adAccountId}/insights?${buildParams(false).toString()}`,
-                    accessToken
+                    accessToken,
+                    signal ? { signal } : undefined,
                 );
             } else {
                 throw err;
@@ -408,7 +416,7 @@ async function getInsightsWithAssetBreakdown(
         return results;
     } catch (error) {
         logger.error('meta', `Failed to get ${breakdown} breakdown`, { nameFilter, error: serializeError(error) });
-        if (isMetaTokenError(error) || (error instanceof MetaGraphError && isMetaRateLimit(error.code)) || rethrow) {
+        if (signal?.aborted || isMetaTokenError(error) || (error instanceof MetaGraphError && isMetaRateLimit(error.code)) || rethrow) {
             throw error;
         }
         return [];
@@ -416,210 +424,249 @@ async function getInsightsWithAssetBreakdown(
 }
 
 /**
- * Get asset feed spec for ads to resolve asset IDs to text
+ * Get asset feed spec for ads to resolve asset IDs to text.
+ * Uses Meta's multi-ID endpoint (/?ids=a,b,c) in batches of 50 to avoid N+1 fan-out.
  */
 async function getAssetFeedSpecs(
     accessToken: string,
-    adIds: string[]
+    adIds: string[],
+    signal?: AbortSignal,
 ): Promise<Map<string, { bodies: Map<string, string>; titles: Map<string, string>; adName: string; campaignName: string }>> {
     const assetFeeds = new Map<string, { bodies: Map<string, string>; titles: Map<string, string>; adName: string; campaignName: string }>();
 
-    // Batch requests in groups of 25 to avoid rate limits
-    const batchSize = 25;
-    for (let i = 0; i < adIds.length; i += batchSize) {
-        const batch = adIds.slice(i, i + batchSize);
+    interface AssetItem {
+        text?: string;
+        hash?: string;
+        url_tags?: string;
+    }
 
-        const promises = batch.map(async (adId) => {
-            try {
-                interface AssetItem {
-                    text?: string;
-                    hash?: string;
-                    url_tags?: string;
+    interface AdWithAssetFeed {
+        id: string;
+        name: string;
+        campaign?: { name: string };
+        creative?: {
+            id: string;
+            asset_feed_spec?: {
+                bodies?: AssetItem[];
+                titles?: AssetItem[];
+            };
+            // For non-dynamic creatives
+            body?: string;
+            title?: string;
+            object_story_spec?: {
+                link_data?: {
+                    message?: string;
+                    name?: string;
+                    // Carousel cards — headlines live per-card here
+                    child_attachments?: Array<{ name?: string }>;
+                };
+                video_data?: { message?: string; title?: string };
+            };
+        };
+    }
+
+    const recordAdFeed = (adId: string, response: AdWithAssetFeed) => {
+        const bodies = new Map<string, string>();
+        const titles = new Map<string, string>();
+        const creative = response.creative;
+
+        if (creative?.asset_feed_spec) {
+            creative.asset_feed_spec.bodies?.forEach((body, idx) => {
+                if (body.text) {
+                    bodies.set(String(idx), body.text);
+                    if (body.hash) bodies.set(body.hash, body.text);
                 }
-
-                interface AdWithAssetFeed {
-                    id: string;
-                    name: string;
-                    campaign?: { name: string };
-                    creative?: {
-                        id: string;
-                        asset_feed_spec?: {
-                            bodies?: AssetItem[];
-                            titles?: AssetItem[];
-                        };
-                        // For non-dynamic creatives
-                        body?: string;
-                        title?: string;
-                        object_story_spec?: {
-                            link_data?: {
-                                message?: string;
-                                name?: string;
-                                // Carousel cards — headlines live per-card here
-                                child_attachments?: Array<{ name?: string }>;
-                            };
-                            video_data?: { message?: string; title?: string };
-                        };
-                    };
+            });
+            creative.asset_feed_spec.titles?.forEach((title, idx) => {
+                if (title.text) {
+                    titles.set(String(idx), title.text);
+                    if (title.hash) titles.set(title.hash, title.text);
                 }
+            });
+            logger.debug('meta', `Ad ${adId} asset_feed_spec`, { bodiesCount: bodies.size, titlesCount: titles.size });
+        } else if (creative) {
+            const bodyText = creative.body ||
+                creative.object_story_spec?.link_data?.message ||
+                creative.object_story_spec?.video_data?.message;
+            const titleText = creative.title ||
+                creative.object_story_spec?.link_data?.name ||
+                creative.object_story_spec?.video_data?.title;
 
-                const response = await graphFetch<AdWithAssetFeed>(
-                    `/${adId}?fields=id,name,campaign{name},creative{id,body,title,asset_feed_spec,object_story_spec}`,
-                    accessToken
-                );
-
-                const bodies = new Map<string, string>();
-                const titles = new Map<string, string>();
-                const creative = response.creative;
-
-                if (creative?.asset_feed_spec) {
-                    // Dynamic Creative - map by both index AND hash (Meta uses hash in breakdown response)
-                    creative.asset_feed_spec.bodies?.forEach((body, idx) => {
-                        if (body.text) {
-                            // Map by index
-                            bodies.set(String(idx), body.text);
-                            // Also map by hash if available
-                            if (body.hash) {
-                                bodies.set(body.hash, body.text);
-                            }
-                        }
-                    });
-                    creative.asset_feed_spec.titles?.forEach((title, idx) => {
-                        if (title.text) {
-                            // Map by index
-                            titles.set(String(idx), title.text);
-                            // Also map by hash if available
-                            if (title.hash) {
-                                titles.set(title.hash, title.text);
-                            }
-                        }
-                    });
-
-                    logger.debug('meta', `Ad ${adId} asset_feed_spec`, { bodiesCount: bodies.size, titlesCount: titles.size });
-                } else if (creative) {
-                    // Non-dynamic creative - single body/title
-                    const bodyText = creative.body ||
-                        creative.object_story_spec?.link_data?.message ||
-                        creative.object_story_spec?.video_data?.message;
-                    const titleText = creative.title ||
-                        creative.object_story_spec?.link_data?.name ||
-                        creative.object_story_spec?.video_data?.title;
-
-                    // For non-DC ads, use '0' as fallback and also try empty string
-                    if (bodyText) {
-                        bodies.set('0', bodyText);
-                        bodies.set('', bodyText);
-                    }
-                    if (titleText) {
-                        titles.set('0', titleText);
-                        titles.set('', titleText);
-                    }
-
-                    // Carousel creatives keep headlines per-card in child_attachments
-                    const childAttachments = creative.object_story_spec?.link_data?.child_attachments;
-                    if (childAttachments?.length) {
-                        childAttachments.forEach((card, idx) => {
-                            if (card.name) titles.set(String(idx), card.name);
-                        });
-                        const firstCardName = childAttachments.find(c => c.name)?.name;
-                        if (firstCardName && !titles.has('')) {
-                            titles.set('', firstCardName);
-                        }
-                    }
-                }
-
-                assetFeeds.set(adId, {
-                    bodies,
-                    titles,
-                    adName: response.name,
-                    campaignName: response.campaign?.name || '',
-                });
-            } catch (error) {
-                logger.error('meta', `Failed to fetch asset feed for ad ${adId}`, { error: serializeError(error) });
+            if (bodyText) {
+                bodies.set('0', bodyText);
+                bodies.set('', bodyText);
             }
-        });
+            if (titleText) {
+                titles.set('0', titleText);
+                titles.set('', titleText);
+            }
 
-        await Promise.all(promises);
+            const childAttachments = creative.object_story_spec?.link_data?.child_attachments;
+            if (childAttachments?.length) {
+                childAttachments.forEach((card, idx) => {
+                    if (card.name) titles.set(String(idx), card.name);
+                });
+                const firstCardName = childAttachments.find(c => c.name)?.name;
+                if (firstCardName && !titles.has('')) {
+                    titles.set('', firstCardName);
+                }
+            }
+        }
+
+        assetFeeds.set(adId, {
+            bodies,
+            titles,
+            adName: response.name,
+            campaignName: response.campaign?.name || '',
+        });
+    };
+
+    const fields = 'id,name,campaign{name},creative{id,body,title,asset_feed_spec,object_story_spec}';
+    const batchSize = 50;
+    for (let i = 0; i < adIds.length; i += batchSize) {
+        if (signal?.aborted) break;
+        const batch = adIds.slice(i, i + batchSize);
+        try {
+            const multi = await graphFetch<Record<string, AdWithAssetFeed>>(
+                `/?ids=${encodeURIComponent(batch.join(','))}&fields=${encodeURIComponent(fields)}`,
+                accessToken,
+                signal ? { signal } : undefined,
+            );
+            for (const [adId, adData] of Object.entries(multi)) {
+                if (adData && typeof adData === 'object') {
+                    recordAdFeed(adId, adData);
+                }
+            }
+        } catch (error) {
+            if (signal?.aborted || isMetaTokenError(error) || (error instanceof MetaGraphError && isMetaRateLimit(error.code))) {
+                throw error;
+            }
+            // One inaccessible/deleted ID can fail a multi-ID batch — fall back for this batch only
+            logger.warn('meta', 'Multi-ID asset feed batch failed; falling back per-ad for batch', {
+                batchSize: batch.length, error: serializeError(error),
+            });
+            for (const adId of batch) {
+                if (signal?.aborted) break;
+                try {
+                    const single = await graphFetch<AdWithAssetFeed>(
+                        `/${adId}?fields=${encodeURIComponent(fields)}`,
+                        accessToken,
+                        signal ? { signal } : undefined,
+                    );
+                    recordAdFeed(adId, single);
+                } catch (singleErr) {
+                    if (signal?.aborted || isMetaTokenError(singleErr) || (singleErr instanceof MetaGraphError && isMetaRateLimit(singleErr.code))) {
+                        throw singleErr;
+                    }
+                    logger.error('meta', `Failed to fetch asset feed for ad ${adId}`, { error: serializeError(singleErr) });
+                }
+            }
+        }
     }
 
     return assetFeeds;
 }
 
 /**
- * Get creative details for specific ads (fallback for non-DC ads)
+ * Get creative details for specific ads (fallback for non-DC ads).
+ * Uses Meta's multi-ID endpoint (/?ids=a,b,c) in batches of 50.
  */
 export async function getAdCreatives(
     accessToken: string,
-    adIds: string[]
+    adIds: string[],
+    signal?: AbortSignal,
 ): Promise<Map<string, MetaAdCreative>> {
     const creatives = new Map<string, MetaAdCreative>();
 
-    // Batch requests in groups of 50 (Meta API limit)
+    interface AdCreativeResponse {
+        id: string;
+        creative?: {
+            id: string;
+            name?: string;
+            body?: string;
+            title?: string;
+            call_to_action_type?: string;
+            object_story_spec?: {
+                link_data?: {
+                    message?: string;
+                    name?: string;
+                    link?: string;
+                    call_to_action?: { type?: string };
+                    child_attachments?: Array<{ name?: string }>;
+                };
+                video_data?: {
+                    message?: string;
+                    title?: string;
+                    link_url?: string;
+                    call_to_action?: { type?: string };
+                };
+            };
+            effective_object_story_id?: string;
+            thumbnail_url?: string;
+        };
+    }
+
+    const recordCreative = (adId: string, response: AdCreativeResponse) => {
+        const creative = response.creative;
+        if (!creative) return;
+        const storySpec = creative.object_story_spec;
+        const linkData = storySpec?.link_data;
+        const videoData = storySpec?.video_data;
+
+        creatives.set(adId, {
+            id: creative.id,
+            name: creative.name,
+            body: creative.body || linkData?.message || videoData?.message,
+            title: creative.title || linkData?.name || videoData?.title ||
+                (linkData?.child_attachments?.map(c => c.name).filter(Boolean).join(' | ') || undefined),
+            callToActionType: creative.call_to_action_type ||
+                linkData?.call_to_action?.type ||
+                videoData?.call_to_action?.type,
+            linkUrl: linkData?.link || videoData?.link_url,
+            thumbnailUrl: creative.thumbnail_url,
+        });
+    };
+
+    const fields = 'creative{id,name,body,title,call_to_action_type,object_story_spec,thumbnail_url}';
     const batchSize = 50;
     for (let i = 0; i < adIds.length; i += batchSize) {
+        if (signal?.aborted) break;
         const batch = adIds.slice(i, i + batchSize);
-
-        // Fetch each ad's creative
-        const promises = batch.map(async (adId) => {
-            try {
-                interface AdCreativeResponse {
-                    id: string;
-                    creative: {
-                        id: string;
-                        name?: string;
-                        body?: string;
-                        title?: string;
-                        call_to_action_type?: string;
-                        object_story_spec?: {
-                            link_data?: {
-                                message?: string;
-                                name?: string;
-                                link?: string;
-                                call_to_action?: { type?: string };
-                                // Carousel cards — headlines live per-card here
-                                child_attachments?: Array<{ name?: string }>;
-                            };
-                            video_data?: {
-                                message?: string;
-                                title?: string;
-                                link_url?: string;
-                                call_to_action?: { type?: string };
-                            };
-                        };
-                        effective_object_story_id?: string;
-                        thumbnail_url?: string;
-                    };
+        try {
+            const multi = await graphFetch<Record<string, AdCreativeResponse>>(
+                `/?ids=${encodeURIComponent(batch.join(','))}&fields=${encodeURIComponent(fields)}`,
+                accessToken,
+                signal ? { signal } : undefined,
+            );
+            for (const [adId, adData] of Object.entries(multi)) {
+                if (adData && typeof adData === 'object') {
+                    recordCreative(adId, adData);
                 }
-
-                const response = await graphFetch<AdCreativeResponse>(
-                    `/${adId}?fields=creative{id,name,body,title,call_to_action_type,object_story_spec,thumbnail_url}`,
-                    accessToken
-                );
-
-                const creative = response.creative;
-                const storySpec = creative.object_story_spec;
-                const linkData = storySpec?.link_data;
-                const videoData = storySpec?.video_data;
-
-                creatives.set(adId, {
-                    id: creative.id,
-                    name: creative.name,
-                    body: creative.body || linkData?.message || videoData?.message,
-                    // Carousels have no top-level title — represent the deck's
-                    // per-card headlines joined in order
-                    title: creative.title || linkData?.name || videoData?.title ||
-                        (linkData?.child_attachments?.map(c => c.name).filter(Boolean).join(' | ') || undefined),
-                    callToActionType: creative.call_to_action_type ||
-                        linkData?.call_to_action?.type ||
-                        videoData?.call_to_action?.type,
-                    linkUrl: linkData?.link || videoData?.link_url,
-                    thumbnailUrl: creative.thumbnail_url,
-                });
-            } catch (error) {
-                logger.error('meta', `Failed to fetch creative for ad ${adId}`, { error: serializeError(error) });
             }
-        });
-
-        await Promise.all(promises);
+        } catch (error) {
+            if (signal?.aborted || isMetaTokenError(error) || (error instanceof MetaGraphError && isMetaRateLimit(error.code))) {
+                throw error;
+            }
+            logger.warn('meta', 'Multi-ID creative batch failed; falling back per-ad for batch', {
+                batchSize: batch.length, error: serializeError(error),
+            });
+            for (const adId of batch) {
+                if (signal?.aborted) break;
+                try {
+                    const single = await graphFetch<AdCreativeResponse>(
+                        `/${adId}?fields=${encodeURIComponent(fields)}`,
+                        accessToken,
+                        signal ? { signal } : undefined,
+                    );
+                    recordCreative(adId, single);
+                } catch (singleErr) {
+                    if (signal?.aborted || isMetaTokenError(singleErr) || (singleErr instanceof MetaGraphError && isMetaRateLimit(singleErr.code))) {
+                        throw singleErr;
+                    }
+                    logger.error('meta', `Failed to fetch creative for ad ${adId}`, { error: serializeError(singleErr) });
+                }
+            }
+        }
     }
 
     return creatives;
@@ -631,7 +678,8 @@ export async function getAdCreatives(
  */
 export async function getTopPerformers(
     accessToken: string,
-    options: TopPerformersOptions
+    options: TopPerformersOptions,
+    signal?: AbortSignal,
 ): Promise<MetaTopPerformer[]> {
     const { adAccountId, datePreset = 'last_90d', limit = 200, productFilter } = options;
 
@@ -643,10 +691,10 @@ export async function getTopPerformers(
     // fall back to the unfiltered top spenders; the caller filters those too.
     const filter = productFilter?.trim();
     const readBreakdown = async (breakdown: 'body_asset' | 'title_asset'): Promise<AssetBreakdownInsight[]> => {
-        if (!filter) return getInsightsWithAssetBreakdown(accessToken, adAccountId, breakdown, datePreset, limit);
+        if (!filter) return getInsightsWithAssetBreakdown(accessToken, adAccountId, breakdown, datePreset, limit, undefined, false, signal);
         try {
             const [byAd, byCampaign] = await Promise.all((['ad.name', 'campaign.name'] as const).map(field =>
-                getInsightsWithAssetBreakdown(accessToken, adAccountId, breakdown, datePreset, limit, { field, value: filter }, true)));
+                getInsightsWithAssetBreakdown(accessToken, adAccountId, breakdown, datePreset, limit, { field, value: filter }, true, signal)));
             const seen = new Set<string>();
             return [...byAd, ...byCampaign]
                 .filter(row => {
@@ -657,11 +705,11 @@ export async function getTopPerformers(
                 })
                 .sort((a, b) => b.spend - a.spend);
         } catch (err) {
-            if (isMetaTokenError(err) || (err instanceof MetaGraphError && isMetaRateLimit(err.code))) {
+            if (signal?.aborted || isMetaTokenError(err) || (err instanceof MetaGraphError && isMetaRateLimit(err.code))) {
                 throw err;
             }
             logger.warn('meta', 'Filtered top performers read failed; using the top spenders instead', { breakdown });
-            return getInsightsWithAssetBreakdown(accessToken, adAccountId, breakdown, datePreset, limit);
+            return getInsightsWithAssetBreakdown(accessToken, adAccountId, breakdown, datePreset, limit, undefined, false, signal);
         }
     };
     const [bodyInsights, titleInsights] = await Promise.all([readBreakdown('body_asset'), readBreakdown('title_asset')]);
@@ -673,7 +721,7 @@ export async function getTopPerformers(
     titleInsights.forEach(i => { if (!i.assetText) unresolvedAdIds.add(i.adId); });
 
     // Step 4: Fetch asset feed specs to resolve asset IDs to text
-    const assetFeeds = await getAssetFeedSpecs(accessToken, Array.from(unresolvedAdIds));
+    const assetFeeds = await getAssetFeedSpecs(accessToken, Array.from(unresolvedAdIds), signal);
 
     // Step 5: Build results with actual copy text
     const results: MetaTopPerformer[] = [];
@@ -742,9 +790,9 @@ export async function getTopPerformers(
     // A zero-match productFilter legitimately has 0 results and must not hammer Meta with 200 creative lookups.
     if (results.length === 0 && !filter) {
         logger.info('meta', 'Falling back to ad-level query — no asset breakdowns found');
-        const insights = await getTopPerformingAds(accessToken, options);
+        const insights = await getTopPerformingAds(accessToken, options, signal);
         const adIds = insights.map(i => i.adId);
-        const creatives = await getAdCreatives(accessToken, adIds);
+        const creatives = await getAdCreatives(accessToken, adIds, signal);
 
         return insights.map(insight => {
             const creative = creatives.get(insight.adId);

@@ -49,8 +49,9 @@ gcloud functions deploy "${FUNCTION_NAME}" \
     --source="${FUNCTION_DIR}" \
     --entry-point=transcodeAndUpload \
     --trigger-http \
-    --memory=2Gi \
+    --memory=4Gi \
     --concurrency=1 \
+    --max-instances=10 \
     --timeout=540s \
     --set-build-env-vars=GOOGLE_NODE_RUN_SCRIPTS="" \
     --format="value(serviceConfig.uri)"  # print only the URL: the full resource includes env var values

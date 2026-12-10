@@ -142,8 +142,9 @@ export async function createCampaign(userId: string, name: string): Promise<Camp
 
 // Strip runtime-only cachedThumbnail from Asset objects before persisting.
 // These are base64 data URLs (30-100KB each) that get re-fetched from Google Drive on load.
-function stripCachedThumbnails<T>(data: T): T {
+export function stripCachedThumbnails<T>(data: T): T {
     if (data === null || data === undefined) return data;
+    if (data instanceof Date || data instanceof Timestamp) return data;
     if (Array.isArray(data)) {
         return data.map(item => stripCachedThumbnails(item)) as unknown as T;
     }

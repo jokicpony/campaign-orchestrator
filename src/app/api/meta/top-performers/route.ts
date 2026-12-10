@@ -14,6 +14,8 @@ const ALLOWED_DATE_PRESETS = new Set<MetaDatePreset>([
     'this_week_mon_today', 'this_week_sun_today', 'this_year',
 ]);
 
+export const maxDuration = 60;
+
 /**
  * POST /api/meta/top-performers
  *
@@ -52,7 +54,7 @@ export async function POST(request: NextRequest) {
             limit: safeLimit,
             sortBy: 'spend',
             productFilter: productFilter || undefined,
-        });
+        }, request.signal);
 
         return NextResponse.json({
             success: true,

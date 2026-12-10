@@ -5,12 +5,17 @@ import { fetchGoogleThumb, isRasterImageBuffer, readResponseBytes } from '@/lib/
 import { logger, serializeError } from '@/lib/logger';
 import sharp from 'sharp';
 
+sharp.concurrency(1);
+sharp.cache(false);
+
+export const maxDuration = 60;
+
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const TARGET_SIZE = 800; // px on longest edge
 const JPEG_QUALITY = 80;
-const MAX_SOURCE_BYTES = 40 * 1024 * 1024; // reject sources larger than 40 MB
+const MAX_SOURCE_BYTES = 15 * 1024 * 1024; // reject sources larger than 15 MB
 const MAX_VIDEO_THUMB_BYTES = 10 * 1024 * 1024; // video thumbnails are small rasters
-const MAX_INPUT_PIXELS = 100_000_000; // sharp decompression-bomb guard (~100 MP)
+const MAX_INPUT_PIXELS = 25_000_000; // sharp decompression-bomb guard (~25 MP, ~100 MB decoded)
 
 /**
  * POST /api/thumbnail-resize
@@ -50,7 +55,7 @@ export async function POST(request: NextRequest) {
                 `${DRIVE_API_BASE}/files/${driveFileId}?fields=thumbnailLink&supportsAllDrives=true`,
                 {
                     headers: { Authorization: `Bearer ${driveAccessToken}` },
-                    signal: AbortSignal.timeout(15_000),
+                    signal: AbortSignal.any([request.signal, AbortSignal.timeout(15_000)]),
                 }
             );
 
@@ -96,7 +101,7 @@ export async function POST(request: NextRequest) {
                 `${DRIVE_API_BASE}/files/${driveFileId}?alt=media&supportsAllDrives=true`,
                 {
                     headers: { Authorization: `Bearer ${driveAccessToken}` },
-                    signal: AbortSignal.timeout(30_000),
+                    signal: AbortSignal.any([request.signal, AbortSignal.timeout(30_000)]),
                 }
             );
 

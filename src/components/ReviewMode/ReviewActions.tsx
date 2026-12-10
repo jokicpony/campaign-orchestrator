@@ -99,7 +99,12 @@ export function ReviewActions({ row, onUpdateRow, userName, shortcutsDisabled = 
                     <span className={`font-medium mr-2 ${c.author === 'builder' ? 'text-accent-primary' : 'text-amber-400'}`}>
                         {c.authorName || (c.author === 'builder' ? 'Builder' : 'Reviewer')}
                     </span>
-                    <span className="text-xs text-foreground-subtle">{new Date(c.createdAt).toLocaleDateString()}</span>
+                    {(() => {
+                        const d = c.createdAt ? new Date(c.createdAt) : null;
+                        return d && !Number.isNaN(d.getTime()) ? (
+                            <span className="text-xs text-foreground-subtle">{d.toLocaleDateString()}</span>
+                        ) : null;
+                    })()}
                     <p className="text-foreground mt-0.5">{c.text}</p>
                 </div>
             ))}

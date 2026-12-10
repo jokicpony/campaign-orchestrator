@@ -48,7 +48,7 @@ interface AdRowProps {
     // Used asset counts across all rows
     usedAssetCounts: Record<string, number>;
     // Auto-add to Active Palette when dropping from historical
-    onAddToActive?: (item: CopyItem) => void;
+    onAddToActive?: (item: CopyItem) => CopyItem | void;
     // Current user's display name for comments
     userName?: string;
     // Global settings for naming conventions
@@ -203,14 +203,18 @@ export function AdRow({
         return parts.length > 0 ? parts.join(activeTemplate.separator) : '';
     }, [globalSettings, row.angleName, row.adType, row.namingValues]);
 
+    // Keep latest onUpdate in a ref so the auto-naming effect doesn't re-fire on every parent render
+    const onUpdateRef = useRef(onUpdate);
+    useEffect(() => { onUpdateRef.current = onUpdate; }, [onUpdate]);
+
     // Sync generated name to row data — relies on page-level debounce for Firestore persistence
     useEffect(() => {
         if (!readyToName) return;
         if (!computedGeneratedName || computedGeneratedName === row.generatedAdName) return;
 
         // Call onUpdate directly — the page-level 3s debounce handles coalescing
-        onUpdate({ generatedAdName: computedGeneratedName });
-    }, [computedGeneratedName, row.generatedAdName, onUpdate, readyToName]);
+        onUpdateRef.current({ generatedAdName: computedGeneratedName });
+    }, [computedGeneratedName, row.generatedAdName, readyToName]);
 
     // Comment helpers
     const comments = row.comments || [];
@@ -275,25 +279,24 @@ export function AdRow({
             return; // Prevent the drop
         }
 
-        // Copywriter results and copy typed into a slot join the Active Palette
-        // (deduped by text there), so other rows can reuse them
+        // Copywriter results, manual copy, and historical winners join the Active Palette
+        // (deduped by type + text there), returning the canonical item so slotItem.masterItem.id stays linked.
+        let canonicalItem = item;
         if ((item.source === 'ai_generated' || item.source === 'manual') && onAddToActive) {
-            onAddToActive(item);
-        }
-
-        // Auto-add historical items to Active Palette
-        if (item.source === 'historical' && onAddToActive) {
-            // Create a new item for the Active Palette
+            canonicalItem = onAddToActive(item) ?? item;
+        } else if (item.source === 'historical' && onAddToActive) {
             const activeItem: CopyItem = {
                 ...item,
                 id: `${item.id}-active-${Date.now()}`,
                 source: 'historical',
             };
-            onAddToActive(activeItem);
+            canonicalItem = onAddToActive(activeItem) ?? activeItem;
         }
 
+        const { sourceAdNames: _droppedAdNames, ...leanMaster } = canonicalItem;
+        void _droppedAdNames;
         const slotItem: SlotItem = {
-            masterItem: item,
+            masterItem: leanMaster,
             isCustomized: false,
         };
 
@@ -695,9 +698,14 @@ export function AdRow({
                                                 }`}>
                                                 {comment.authorName || (comment.author === 'builder' ? 'Builder' : 'Reviewer')}
                                             </span>
-                                            <span className="text-foreground-subtle text-[10px]">
-                                                {new Date(comment.createdAt).toLocaleDateString()}
-                                            </span>
+                                            {(() => {
+                                                const d = comment.createdAt ? new Date(comment.createdAt) : null;
+                                                return d && !Number.isNaN(d.getTime()) ? (
+                                                    <span className="text-foreground-subtle text-[10px]">
+                                                        {d.toLocaleDateString()}
+                                                    </span>
+                                                ) : null;
+                                            })()}
                                         </div>
                                         <p className="text-foreground">{comment.text}</p>
                                     </div>

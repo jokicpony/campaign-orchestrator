@@ -100,7 +100,18 @@ export async function POST(request: NextRequest) {
     if (action === 'pages') {
         const parsed = pagesSchema.safeParse(body);
         if (!parsed.success) return NextResponse.json({ error: 'Invalid request' }, { status: 400 });
-        const pages = await Promise.all(parsed.data.urls.map(url => readPage(url, authed)));
+        // Bound concurrency to 2 so multiple large PDFs/pages don't spike RAM simultaneously
+        const urls = parsed.data.urls;
+        const pages: CopyContextPage[] = new Array(urls.length);
+        let nextIdx = 0;
+        const worker = async () => {
+            for (;;) {
+                const idx = nextIdx++;
+                if (idx >= urls.length) return;
+                pages[idx] = await readPage(urls[idx], authed);
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(2, urls.length) }, () => worker()));
         return NextResponse.json({ pages });
     }
 
@@ -238,13 +249,14 @@ function streamCopy(input: z.infer<typeof writeSchema>, key: string, user: Authe
                 const { modelId, thinking } = attempts[i];
                 let wrote = false;
                 try {
+                    const attemptSignal = AbortSignal.any([signal, AbortSignal.timeout(50_000)]);
                     const result = streamText({
                         model: google(modelId),
                         system,
                         messages,
                         maxOutputTokens: 8192,
                         providerOptions: thinking ? thinkingOptionsFor(modelId) : undefined,
-                        abortSignal: signal,
+                        abortSignal: attemptSignal,
                     });
                     let finishReason: string | undefined;
                     // fullStream, not textStream: textStream silently drops error

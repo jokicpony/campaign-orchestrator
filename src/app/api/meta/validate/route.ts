@@ -25,6 +25,7 @@ export async function POST(request: NextRequest) {
             `${GRAPH_API_BASE}/me?fields=id,name`,
             {
                 headers: { Authorization: `Bearer ${accessToken}` },
+                signal: AbortSignal.any([request.signal, AbortSignal.timeout(15_000)]),
             }
         );
 

@@ -147,6 +147,14 @@ function BuildModeContent({
         return /^[a-zA-Z0-9_-]{1,200}$/.test(candidate) ? candidate : null;
     };
 
+    const handleAssetThumbnailCached = useCallback((driveFileId: string, permanentThumbnailUrl: string) => {
+        setDriveAssets(prev => prev.map(a =>
+            a.driveFileId === driveFileId && !a.permanentThumbnailUrl
+                ? { ...a, permanentThumbnailUrl }
+                : a
+        ));
+    }, []);
+
     // Refresh assets from stored folder URL (called after Drive reconnect)
     const handleRefreshAssets = useCallback(async () => {
         const folderUrl = safeBrief.driveFolderUrl;
@@ -156,60 +164,74 @@ function BuildModeContent({
 
         setIsAssetsLoading(true);
         try {
-            const loadedAssets = await loadFolderAssets(driveAccessToken, folderId);
+            const loadedAssets = await loadFolderAssets(
+                driveAccessToken,
+                folderId,
+                undefined,
+                undefined,
+                handleAssetThumbnailCached,
+            );
             setDriveAssets(loadedAssets);
         } catch (err) {
             console.error('Failed to refresh assets:', err);
         } finally {
             setIsAssetsLoading(false);
         }
-    }, [safeBrief.driveFolderUrl, driveAccessToken]);
+    }, [safeBrief.driveFolderUrl, driveAccessToken, handleAssetThumbnailCached]);
 
-    // Auto-refresh assets when Drive reconnects and assets are empty
-    // (async IIFE avoids calling setState synchronously inside the effect body)
+    // Auto-refresh assets once per (token, folder) when Drive is connected and assets are empty.
+    // BuildMode is the single owner of auto-loading so AssetLibrary doesn't trigger a duplicate fetch.
+    const autoLoadedFolderRef = useRef<string | null>(null);
     React.useEffect(() => {
         const folderUrl = safeBrief.driveFolderUrl;
         if (!folderUrl || !driveAccessToken || driveAssets.length > 0) return;
         const folderId = extractFolderId(folderUrl);
         if (!folderId) return;
+        const loadKey = `${driveAccessToken}|${folderId}`;
+        if (autoLoadedFolderRef.current === loadKey) return;
+        autoLoadedFolderRef.current = loadKey;
 
-        let cancelled = false;
+        const controller = new AbortController();
         (async () => {
             setIsAssetsLoading(true);
             try {
-                const loadedAssets = await loadFolderAssets(driveAccessToken, folderId);
-                if (!cancelled) setDriveAssets(loadedAssets);
+                const loadedAssets = await loadFolderAssets(
+                    driveAccessToken,
+                    folderId,
+                    undefined,
+                    controller.signal,
+                    handleAssetThumbnailCached,
+                );
+                if (!controller.signal.aborted) setDriveAssets(loadedAssets);
             } catch (err) {
-                if (!cancelled) console.error('Failed to refresh assets:', err);
+                if (!controller.signal.aborted) console.error('Failed to refresh assets:', err);
             } finally {
-                if (!cancelled) setIsAssetsLoading(false);
+                if (!controller.signal.aborted) setIsAssetsLoading(false);
             }
         })();
-        return () => { cancelled = true; };
-    }, [safeBrief.driveFolderUrl, driveAccessToken, driveAssets.length]);
+        return () => { controller.abort(); };
+    }, [safeBrief.driveFolderUrl, driveAccessToken, driveAssets.length, handleAssetThumbnailCached]);
 
     // ========================================
     // Palette Handlers
     // ========================================
 
-    const handleAddToActive = useCallback((itemOrItems: CopyItem | CopyItem[]) => {
-        const items = Array.isArray(itemOrItems) ? itemOrItems : [itemOrItems];
-
-        // Deduplicate: skip items whose text already exists in active palette
-        const existingTexts = new Set(
-            campaign.palette.active.map(a => a.text.trim().toLowerCase())
+    const handleAddToActive = useCallback((item: CopyItem): CopyItem => {
+        const current = campaignRef.current;
+        const norm = (t: string) => t.trim().toLowerCase();
+        const existing = current.palette.active.find(
+            a => a.type === item.type && norm(a.text) === norm(item.text)
         );
-        const newItems = items.filter(item => !existingTexts.has(item.text.trim().toLowerCase()));
+        if (existing) return existing;
 
-        if (newItems.length === 0) return; // All items already present
-
-        onUpdateCampaign({
-            palette: {
-                ...campaign.palette,
-                active: [...campaign.palette.active, ...newItems],
-            },
-        }, `Add ${newItems.length} to Active Palette`);
-    }, [campaign.palette, onUpdateCampaign]);
+        const nextPalette = {
+            ...current.palette,
+            active: [...current.palette.active, item],
+        };
+        campaignRef.current = { ...current, palette: nextPalette };
+        onUpdateCampaign({ palette: nextPalette }, 'Add 1 to Active Palette');
+        return item;
+    }, [onUpdateCampaign]);
 
     const handleRemoveFromActive = useCallback((id: string) => {
         onUpdateCampaign({
@@ -275,7 +297,8 @@ function BuildModeContent({
                 return;
             }
             const merged = [...fresh, ...current.palette.historical]
-                .sort((a, b) => (b.metrics?.spend ?? 0) - (a.metrics?.spend ?? 0));
+                .sort((a, b) => (b.metrics?.spend ?? 0) - (a.metrics?.spend ?? 0))
+                .slice(0, 100);
             onUpdateCampaign({
                 palette: { ...current.palette, historical: merged },
             }, `Import ${fresh.length} top performers from Meta`);
@@ -399,9 +422,24 @@ function BuildModeContent({
     const handleDuplicateRow = useCallback((rowId: string) => {
         const rowToDuplicate = campaign.rows.find(row => row.id === rowId);
         if (rowToDuplicate) {
+            const {
+                lastPublishedAt: _lastPublishedAt,
+                metaAdId: _metaAdId,
+                reviewStatus: _reviewStatus,
+                approvedAt: _approvedAt,
+                comments: _comments,
+                ...cleanRow
+            } = rowToDuplicate;
+            void _lastPublishedAt; void _metaAdId; void _reviewStatus; void _approvedAt; void _comments;
             const newRow: AdRow = {
-                ...rowToDuplicate,
+                ...cleanRow,
                 id: `row-${Date.now()}`,
+                assets: [...rowToDuplicate.assets],
+                slots: {
+                    ...rowToDuplicate.slots,
+                    primaryTexts: [...rowToDuplicate.slots.primaryTexts],
+                    headlines: [...rowToDuplicate.slots.headlines],
+                },
                 createdAt: new Date(),
                 updatedAt: new Date(),
             };
@@ -416,12 +454,22 @@ function BuildModeContent({
     const handleDuplicateStructure = useCallback((rowId: string) => {
         const rowToDuplicate = campaign.rows.find(row => row.id === rowId);
         if (rowToDuplicate) {
+            const {
+                lastPublishedAt: _lastPublishedAt,
+                metaAdId: _metaAdId,
+                reviewStatus: _reviewStatus,
+                approvedAt: _approvedAt,
+                comments: _comments,
+                ...cleanRow
+            } = rowToDuplicate;
+            void _lastPublishedAt; void _metaAdId; void _reviewStatus; void _approvedAt; void _comments;
             const newRow: AdRow = {
-                ...rowToDuplicate,
+                ...cleanRow,
                 id: `row-${Date.now()}`,
                 assets: [], // Strip assets
                 slots: {
                     ...rowToDuplicate.slots,
+                    primaryTexts: [...rowToDuplicate.slots.primaryTexts],
                     // Assets are stripped, so shrink carousel-grown headline
                     // slots back (filled ones are kept)
                     headlines: normalizeHeadlineSlots(rowToDuplicate.slots.headlines, rowToDuplicate.adType, 0),
@@ -581,7 +629,9 @@ function BuildModeContent({
         };
         const key = item.type === 'headline' ? 'headlines' : 'primaryTexts';
         const nextSlots = [...row.slots[key]];
-        nextSlots[place.slotIndex] = { masterItem: master, isCustomized: false };
+        const { sourceAdNames: _droppedAdNames, ...leanMaster } = master;
+        void _droppedAdNames;
+        nextSlots[place.slotIndex] = { masterItem: leanMaster, isCustomized: false };
         const updates: Partial<Campaign> = {
             rows: current.rows.map(r => (r.id === rowId
                 ? { ...r, slots: { ...r.slots, [key]: nextSlots }, updatedAt: new Date() }
@@ -593,44 +643,106 @@ function BuildModeContent({
         return { ok: true, message: `Added to ${rowLabel(row, index)} · ${column} ${place.slotIndex + 1}` };
     }, [onUpdateCampaign]);
 
-    // Add a copy item into the next empty slot on every ad in the campaign.
+    // Add a copy item into the next empty slot on every ad in the campaign in one batched update.
     const handleUseCopyAll = useCallback((item: CopyItem): UseCopyResult => {
         const current = campaignRef.current;
         if (current.rows.length === 0) return { ok: false, message: 'Add an ad first' };
+        const norm = (t: string) => t.trim().toLowerCase();
+        const existing = current.palette.active.find(a => a.type === item.type && norm(a.text) === norm(item.text));
+        const master: CopyItem = existing ?? {
+            ...item,
+            id: item.source === 'historical' ? `${item.id}-copy-${Date.now()}` : item.id,
+            source: item.source ?? 'ai_generated',
+            createdAt: new Date(),
+        };
+        const { sourceAdNames: _droppedAdNames, ...leanMaster } = master;
+        void _droppedAdNames;
+        const key = item.type === 'headline' ? 'headlines' : 'primaryTexts';
+        const now = new Date();
         let added = 0;
         let skipped = 0;
-        for (const row of current.rows) {
-            if (handleUseCopy(row.id, item).ok) added++;
-            else skipped++;
-        }
+        const nextRows = current.rows.map(row => {
+            const place = findSlotFor(row, item.type, item.text);
+            if (!place.ok) {
+                skipped++;
+                return row;
+            }
+            added++;
+            const nextSlots = [...row.slots[key]];
+            nextSlots[place.slotIndex] = { masterItem: leanMaster, isCustomized: false };
+            return { ...row, slots: { ...row.slots, [key]: nextSlots }, updatedAt: now };
+        });
         if (added === 0) {
             return { ok: false, message: 'Already in every ad or all slots are full.' };
         }
+        const updates: Partial<Campaign> = {
+            rows: nextRows,
+            palette: existing ? current.palette : { ...current.palette, active: [...current.palette.active, master] },
+        };
+        campaignRef.current = { ...current, ...updates } as Campaign;
+        onUpdateCampaign(updates, 'Use copy on all ads');
         return {
             ok: true,
             message: skipped > 0
                 ? `Added to ${added} ad${added === 1 ? '' : 's'} (${skipped} already had it or full)`
                 : `Added to all ${added} ad${added === 1 ? '' : 's'}`,
         };
-    }, [handleUseCopy]);
+    }, [onUpdateCampaign]);
 
     // Fill this ad: each piece goes into the row's next empty slot of its type, in
     // order, until it has what was asked for (copy already in the ad is skipped).
     const handleFill = useCallback((rowId: string, items: CopyItem[], counts: { headlines: number; primaryTexts: number }): UseCopyResult => {
+        const current = campaignRef.current;
+        const index = current.rows.findIndex(r => r.id === rowId);
+        if (index === -1) return { ok: false, message: 'Ad not found.' };
+        const label = rowLabel(current.rows[index], index);
+        const norm = (t: string) => t.trim().toLowerCase();
+        const activeCopy = [...current.palette.active];
+        let workingRow: AdRow = {
+            ...current.rows[index],
+            slots: {
+                ...current.rows[index].slots,
+                headlines: [...current.rows[index].slots.headlines],
+                primaryTexts: [...current.rows[index].slots.primaryTexts],
+            },
+        };
         const placed = { headlines: 0, primaryTexts: 0 };
+        const now = new Date();
+        let paletteChanged = false;
         for (const item of items) {
             const key = item.type === 'headline' ? 'headlines' : 'primaryTexts';
             if (placed[key] >= counts[key]) continue;
-            if (handleUseCopy(rowId, item).ok) placed[key]++;
+            const place = findSlotFor(workingRow, item.type, item.text);
+            if (!place.ok) continue;
+            let master = activeCopy.find(a => a.type === item.type && norm(a.text) === norm(item.text));
+            if (!master) {
+                master = {
+                    ...item,
+                    id: item.source === 'historical' ? `${item.id}-copy-${Date.now()}` : item.id,
+                    source: item.source ?? 'ai_generated',
+                    createdAt: now,
+                };
+                activeCopy.push(master);
+                paletteChanged = true;
+            }
+            const { sourceAdNames: _droppedAdNames, ...leanMaster } = master;
+            void _droppedAdNames;
+            const nextSlots = [...workingRow.slots[key]];
+            nextSlots[place.slotIndex] = { masterItem: leanMaster, isCustomized: false };
+            workingRow = { ...workingRow, slots: { ...workingRow.slots, [key]: nextSlots }, updatedAt: now };
+            placed[key]++;
         }
-        const rows = campaignRef.current.rows;
-        const index = rows.findIndex(r => r.id === rowId);
-        const label = index >= 0 ? rowLabel(rows[index], index) : 'the ad';
         if (placed.headlines + placed.primaryTexts === 0) {
             return { ok: false, message: `Nothing went into ${label}: its slots are full or already hold this copy.` };
         }
+        const updates: Partial<Campaign> = {
+            rows: current.rows.map(r => (r.id === rowId ? workingRow : r)),
+            ...(paletteChanged ? { palette: { ...current.palette, active: activeCopy } } : {}),
+        };
+        campaignRef.current = { ...current, ...updates } as Campaign;
+        onUpdateCampaign(updates, 'Fill ad copy');
         return { ok: true, message: `Filled ${countPhrase(placed)} in ${label}.` };
-    }, [handleUseCopy]);
+    }, [onUpdateCampaign]);
 
     // The selected ad as every copy card sees it: Use, "In ad" and "Full" all come from here.
     const copyTarget = useMemo<CopyTarget>(() => {
@@ -687,6 +799,8 @@ function BuildModeContent({
                             onDriveFolderUrlChange={handleDriveFolderUrlChange}
                             assets={driveAssets}
                             onAssetsLoaded={handleDriveAssetsLoaded}
+                            isLoading={isAssetsLoading}
+                            onAssetThumbnailCached={handleAssetThumbnailCached}
                         />
                     </div>
 
@@ -765,6 +879,7 @@ function BuildModeContent({
                             ref={copywriterRef}
                             campaignId={campaign.id}
                             rows={campaign.rows}
+                            getLatestRows={() => campaignRef.current.rows}
                             targetRowId={effectiveTargetId}
                             brief={safeBrief}
                             onBriefChange={updateBrief}

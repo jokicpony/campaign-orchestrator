@@ -1,7 +1,7 @@
 import { FieldValue } from '@google-cloud/firestore';
 import { getServerFirestore } from './gcpFirestore';
 import { logger, serializeError } from '@/lib/logger';
-import { costMicros, dayKey, usageDocId, type UsageDay, type UsageKind } from '@/lib/ai/usage';
+import { costMicros, dayKey, sumTotals, USAGE_KINDS, usageDocId, type UsageDay, type UsageKind } from '@/lib/ai/usage';
 
 /**
  * Daily AI usage totals, one document per model per UTC day in `aiUsage`
@@ -30,7 +30,8 @@ export async function recordAiUsage(entry: {
     const day = dayKey(now);
     const cost = costMicros(entry.model, day, { inputTokens, cachedTokens, outputTokens });
     try {
-        const write = getServerFirestore().collection(COLLECTION).doc(usageDocId(day, entry.model)).set({
+        // Shard by uid so concurrent team generations never contend on a single Firestore doc
+        const write = getServerFirestore().collection(COLLECTION).doc(usageDocId(day, entry.model, entry.uid)).set({
             day,
             model: entry.model,
             updatedAt: now,
@@ -61,11 +62,35 @@ export async function recordAiUsage(entry: {
     }
 }
 
-/** Every model's daily totals from `fromDay` (YYYY-MM-DD) on. */
+/** Every model's daily totals from `fromDay` (YYYY-MM-DD) on, merging per-user shards and legacy docs. */
 export async function readAiUsage(fromDay: string): Promise<UsageDay[]> {
     const snap = await getServerFirestore().collection(COLLECTION).where('day', '>=', fromDay).get();
-    return snap.docs.map(doc => {
+    const merged = new Map<string, UsageDay>();
+    for (const doc of snap.docs) {
         const d = doc.data() as { day: string; model: string; kinds?: UsageDay['kinds']; people?: UsageDay['people'] };
-        return { day: d.day, model: d.model, priced: false, kinds: d.kinds ?? {}, people: d.people ?? {} };
-    });
+        const key = `${d.day}\0${d.model}`;
+        let agg = merged.get(key);
+        if (!agg) {
+            agg = { day: d.day, model: d.model, priced: false, kinds: {}, people: {} };
+            merged.set(key, agg);
+        }
+        if (d.kinds) {
+            for (const kind of USAGE_KINDS) {
+                if (d.kinds[kind]) {
+                    agg.kinds[kind] = sumTotals([agg.kinds[kind], d.kinds[kind]]);
+                }
+            }
+        }
+        if (d.people) {
+            for (const [uid, person] of Object.entries(d.people)) {
+                const prev = agg.people[uid];
+                agg.people[uid] = {
+                    email: person.email ?? prev?.email,
+                    calls: (prev?.calls ?? 0) + (person.calls ?? 0),
+                    costMicros: (prev?.costMicros ?? 0) + (person.costMicros ?? 0),
+                };
+            }
+        }
+    }
+    return [...merged.values()];
 }

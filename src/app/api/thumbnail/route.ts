@@ -3,7 +3,8 @@ import { requireAuth } from '@/lib/server/verifyAuth';
 import { logger, serializeError } from '@/lib/logger';
 import { fetchGoogleThumb, readResponseBytes } from '@/lib/server/streamBody';
 
-const MAX_BYTES = 10 * 1024 * 1024; // 10 MB
+// Keep base64 JSON response safely under Vercel's 4.5 MB payload limit (~4.0 MB at 3 MB raw)
+const MAX_BYTES = 3 * 1024 * 1024; // 3 MB
 
 /**
  * POST /api/thumbnail

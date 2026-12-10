@@ -30,6 +30,7 @@ export default function Home() {
     archivedCampaigns,
     renameCampaign,
     updateCampaign,
+    waitForPendingSaves,
     reorderCampaigns,
   } = useCampaigns();
 
@@ -98,11 +99,13 @@ export default function Home() {
       } finally {
         savesInFlightRef.current -= 1;
       }
+    } else if (savesInFlightRef.current > 0) {
+      await waitForPendingSaves();
     }
     if (savesInFlightRef.current === 0 && !hasPendingEditsRef.current && !saveFailedRef.current) {
       setHasPendingEdits(false);
     }
-  }, [updateCampaign]);
+  }, [updateCampaign, waitForPendingSaves]);
 
   // Debounced save to Firestore bound to a specific campaign ID.
   const debouncedSave = useCallback((campaignId: string, updates: Partial<Campaign>) => {
@@ -169,12 +172,12 @@ export default function Home() {
     debouncedSave(campaignId, updates);
   }, [activeCampaignId, isLocked, debouncedSave, updateCampaign]);
 
-  // Closing or reloading the tab inside the 3 s window would drop the last
-  // edits: flush them now and let the browser ask "Leave site?".
+  // Closing or reloading the tab while edits are queued, in flight, or failed
+  // would drop them: flush now and let the browser ask "Leave site?".
   useEffect(() => {
     const onBeforeUnload = (event: BeforeUnloadEvent) => {
-      if (!hasPendingEditsRef.current) return;
-      void flushPendingSave();
+      if (!hasPendingEditsRef.current && savesInFlightRef.current === 0 && !saveFailedRef.current) return;
+      if (hasPendingEditsRef.current) void flushPendingSave();
       event.preventDefault();
       event.returnValue = '';
     };

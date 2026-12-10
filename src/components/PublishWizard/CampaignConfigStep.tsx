@@ -429,11 +429,13 @@ export function CampaignConfigStep({ settings, onUpdate }: CampaignConfigStepPro
                     </div>
                     <input
                         type="datetime-local"
-                        value={settings.scheduledStartDate
-                            ? new Date(new Date(settings.scheduledStartDate).getTime() - new Date().getTimezoneOffset() * 60000)
-                                .toISOString().slice(0, 16)
-                            : ''
-                        }
+                        value={(() => {
+                            if (!settings.scheduledStartDate) return '';
+                            const d = new Date(settings.scheduledStartDate);
+                            if (Number.isNaN(d.getTime())) return '';
+                            return new Date(d.getTime() - d.getTimezoneOffset() * 60000)
+                                .toISOString().slice(0, 16);
+                        })()}
                         onChange={(e) => {
                             const val = e.target.value;
                             onUpdate({

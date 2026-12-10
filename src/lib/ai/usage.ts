@@ -110,9 +110,12 @@ export function windowStart(today: string, days: number): string {
     return dayKey(d);
 }
 
-/** Firestore document id for a model's day (ids can't hold "/"). */
-export function usageDocId(day: string, model: string): string {
-    return `${day}_${model.replace(/[^A-Za-z0-9.-]/g, '_')}`;
+/** Firestore document id for a model's day, optionally sharded by uid to avoid write contention. */
+export function usageDocId(day: string, model: string, uid?: string): string {
+    const safeModel = model.replace(/[^A-Za-z0-9.-]/g, '_');
+    if (!uid) return `${day}_${safeModel}`;
+    const safeUid = uid.replace(/[^A-Za-z0-9.-]/g, '_');
+    return `${day}_${safeModel}_${safeUid}`;
 }
 
 /** Days kept in Settings → Usage's longest window. */

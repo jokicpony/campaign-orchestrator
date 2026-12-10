@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useAuth } from '@/components/AuthContext';
 import {
+    getCampaign,
     listAllCampaigns,
     createCampaign,
     updateCampaign as updateCampaignInFirestore,
@@ -44,6 +45,7 @@ interface UseCampaignsReturn {
     restoreCampaign: (id: string) => Promise<void>;
     renameCampaign: (id: string, newName: string) => Promise<void>;
     updateCampaign: (updates: Partial<Campaign>, targetCampaignId?: string) => Promise<boolean>;
+    waitForPendingSaves: () => Promise<void>;
     reorderCampaigns: (reorderedCampaigns: Campaign[]) => Promise<void>;
 
     // Refresh
@@ -88,6 +90,9 @@ export function useCampaigns(): UseCampaignsReturn {
 
     // Refs for lock management
     const lockRefreshInterval = useRef<NodeJS.Timeout | null>(null);
+    // Monotonic token incremented on every tab switch, release, or unmount so
+    // stale async lock/fetch responses can never overwrite or leak intervals.
+    const lockSessionRef = useRef(0);
     // Only the campaign id this client actually locked — prevents a viewer of
     // a teammate's locked campaign from clearing their lock when switching tabs.
     const heldLockIdRef = useRef<string | null>(null);
@@ -99,6 +104,11 @@ export function useCampaigns(): UseCampaignsReturn {
     // Pending updates per campaign id, so a save that's retried or still in
     // flight after you switch campaigns lands in the campaign it came from.
     const pendingQueueRef = useRef<Map<string, Partial<Campaign>>>(new Map());
+    // Deleted campaign IDs — prevents retrying writes against a deleted doc
+    const deletedIdsRef = useRef<Set<string>>(new Set());
+    // Debounced reorder persistence + last known Firestore positions
+    const reorderTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+    const persistedPositionsRef = useRef<Map<string, number>>(new Map());
 
     // Get active campaign (only non-archived)
     const activeCampaigns = campaigns.filter(c => c.archiveStatus !== 'archived');
@@ -116,29 +126,37 @@ export function useCampaigns(): UseCampaignsReturn {
         }
     }, []);
 
-    const tryAcquireLock = useCallback(async (campaignId: string) => {
+    const tryAcquireLock = useCallback(async (campaignId: string, expectedSession?: number) => {
         if (!user) return false;
+        const session = expectedSession ?? ++lockSessionRef.current;
         clearLockRefresh();
         try {
             const result = await acquireLock(campaignId, user.uid, user.displayName || undefined);
-            // Ignore stale result if the user already switched away
-            if (activeCampaignIdRef.current && activeCampaignIdRef.current !== campaignId) {
+            // Ignore stale result if the user already switched away or another lock attempt started
+            if (session !== lockSessionRef.current || (activeCampaignIdRef.current && activeCampaignIdRef.current !== campaignId)) {
                 if (result.success) {
                     releaseLock(campaignId, user.uid).catch(() => {});
                 }
                 return false;
             }
             if (result.success) {
+                clearLockRefresh();
                 heldLockIdRef.current = campaignId;
                 setIsLocked(false);
                 setLockedBy(null);
 
                 lockRefreshInterval.current = setInterval(async () => {
+                    if (session !== lockSessionRef.current) {
+                        clearLockRefresh();
+                        return;
+                    }
                     try {
                         const stillHeld = await refreshLock(campaignId, user.uid);
-                        if (!stillHeld && heldLockIdRef.current === campaignId) {
+                        if (!stillHeld && heldLockIdRef.current === campaignId && session === lockSessionRef.current) {
                             heldLockIdRef.current = null;
                             clearLockRefresh();
+                            setIsLocked(true);
+                            setLockedBy('Another user');
                         }
                     } catch (err) {
                         console.error('Failed to refresh lock:', err);
@@ -158,7 +176,8 @@ export function useCampaigns(): UseCampaignsReturn {
         }
     }, [user, clearLockRefresh]);
 
-    const releaseCurrentLock = useCallback(async () => {
+    const releaseCurrentLock = useCallback(async (bumpSession = true) => {
+        if (bumpSession) lockSessionRef.current += 1;
         clearLockRefresh();
         const heldId = heldLockIdRef.current;
         heldLockIdRef.current = null;
@@ -173,10 +192,15 @@ export function useCampaigns(): UseCampaignsReturn {
         setLockedBy(null);
     }, [user, clearLockRefresh]);
 
-    // Release lock timer on unmount
+    // Release lock timer and pending reorder timer on unmount
     useEffect(() => {
         return () => {
+            lockSessionRef.current += 1;
             clearLockRefresh();
+            if (reorderTimeoutRef.current) {
+                clearTimeout(reorderTimeoutRef.current);
+                reorderTimeoutRef.current = null;
+            }
         };
     }, [clearLockRefresh]);
 
@@ -197,6 +221,11 @@ export function useCampaigns(): UseCampaignsReturn {
         try {
             setError(null);
             const loadedCampaigns = await listAllCampaigns();
+            persistedPositionsRef.current = new Map(
+                loadedCampaigns
+                    .filter(c => typeof c.position === 'number')
+                    .map(c => [c.id, c.position as number])
+            );
             setCampaigns(loadedCampaigns);
 
             // Open a campaign that has a tab: the one already open, else the one
@@ -274,11 +303,22 @@ export function useCampaigns(): UseCampaignsReturn {
 
     const selectCampaign = useCallback(async (id: string) => {
         if (id === activeCampaignIdRef.current) return;
-        await releaseCurrentLock();
-        setActiveCampaignId(id);
+        const session = ++lockSessionRef.current;
         activeCampaignIdRef.current = id;
+        setActiveCampaignId(id);
+        await releaseCurrentLock(false);
+        if (session !== lockSessionRef.current) return;
         markOpened(id);
-        await tryAcquireLock(id);
+        const [fresh] = await Promise.all([
+            getCampaign(id).catch(err => {
+                console.error('Failed to refresh selected campaign:', err);
+                return null;
+            }),
+            tryAcquireLock(id, session),
+        ]);
+        if (fresh && session === lockSessionRef.current && !pendingQueueRef.current.has(id)) {
+            setCampaigns(prev => prev.map(c => (c.id === id ? fresh : c)));
+        }
     }, [releaseCurrentLock, tryAcquireLock, markOpened]);
 
     const addCampaign = useCallback(async (name?: string): Promise<Campaign | null> => {
@@ -336,6 +376,7 @@ export function useCampaigns(): UseCampaignsReturn {
             }
 
             // Delete from Firestore, and drop any save still queued for it
+            deletedIdsRef.current.add(id);
             pendingQueueRef.current.delete(id);
             await deleteCampaignInFirestore(id);
 
@@ -374,6 +415,7 @@ export function useCampaigns(): UseCampaignsReturn {
     const updateCampaign = useCallback(async (updates: Partial<Campaign>, targetCampaignId?: string): Promise<boolean> => {
         const targetId = targetCampaignId ?? activeCampaignIdRef.current;
         if (!targetId) return false;
+        if (deletedIdsRef.current.has(targetId)) return false;
         if (targetId === activeCampaignIdRef.current && isLocked) {
             setError('Campaign is locked by another user');
             return false;
@@ -383,10 +425,15 @@ export function useCampaigns(): UseCampaignsReturn {
         const queue = pendingQueueRef.current;
         queue.set(targetId, { ...queue.get(targetId), ...updates });
 
-        // If a drain loop is already running, await it (it will pick up our batch)
-        if (saveDrainPromiseRef.current) {
-            await saveDrainPromiseRef.current;
-            return !queue.has(targetId);
+        // If a drain loop is already running, await it (it will pick up our batch).
+        // If our batch is still queued after it finishes (e.g. arrived right as it exited),
+        // fall through to drain once rather than stranding the edit.
+        const activeDrain = saveDrainPromiseRef.current;
+        if (activeDrain) {
+            await activeDrain;
+            if (!queue.has(targetId) || saveDrainPromiseRef.current !== null) {
+                return !queue.has(targetId);
+            }
         }
 
         // Drain the queue one campaign's batch at a time. A batch that fails stays
@@ -399,6 +446,7 @@ export function useCampaigns(): UseCampaignsReturn {
                     if (!id) break;
                     const batch = queue.get(id)!;
                     queue.delete(id);
+                    if (deletedIdsRef.current.has(id)) continue;
 
                     try {
                         setSaving(true);
@@ -407,10 +455,18 @@ export function useCampaigns(): UseCampaignsReturn {
                             prev.map(c => (c.id === id ? { ...c, ...batch, updatedAt: new Date() } : c))
                         );
                     } catch (err) {
-                        queue.set(id, { ...batch, ...queue.get(id) });
-                        failed.add(id);
-                        console.error('Failed to update campaign:', err);
-                        setError('Save failed — retrying on next change');
+                        const code = (err as { code?: string } | null)?.code;
+                        if (code === 'not-found' || deletedIdsRef.current.has(id)) {
+                            // Campaign was deleted remotely or locally — drop the orphaned batch
+                            deletedIdsRef.current.add(id);
+                            queue.delete(id);
+                            console.warn(`Dropped queued save for deleted campaign ${id}`);
+                        } else {
+                            queue.set(id, { ...batch, ...queue.get(id) });
+                            failed.add(id);
+                            console.error('Failed to update campaign:', err);
+                            setError('Save failed — retrying on next change');
+                        }
                     }
                 }
             } finally {
@@ -427,16 +483,40 @@ export function useCampaigns(): UseCampaignsReturn {
         return !queue.has(targetId);
     }, [isLocked]);
 
-    // Reorder campaigns (for drag-and-drop tabs)
-    const reorderCampaigns = useCallback(async (reorderedCampaigns: Campaign[]) => {
-        setCampaigns(reorderedCampaigns);
-        try {
-            await Promise.all(
-                reorderedCampaigns.map((campaign, index) => setCampaignPosition(campaign.id, index))
-            );
-        } catch (err) {
-            console.error('Failed to persist campaign order:', err);
+    const waitForPendingSaves = useCallback(async () => {
+        while (saveDrainPromiseRef.current) {
+            await saveDrainPromiseRef.current;
         }
+    }, []);
+
+    // Reorder active campaigns (preserving archived campaigns and debouncing Firestore writes)
+    const reorderCampaigns = useCallback(async (reorderedCampaigns: Campaign[]) => {
+        setCampaigns(prev => {
+            const archived = prev.filter(c => c.archiveStatus === 'archived');
+            const updatedActive = reorderedCampaigns.map((c, index) => ({ ...c, position: index }));
+            return [...updatedActive, ...archived];
+        });
+
+        if (reorderTimeoutRef.current) {
+            clearTimeout(reorderTimeoutRef.current);
+        }
+        reorderTimeoutRef.current = setTimeout(async () => {
+            reorderTimeoutRef.current = null;
+            const changed = reorderedCampaigns
+                .map((campaign, index) => ({ id: campaign.id, index }))
+                .filter(({ id, index }) => persistedPositionsRef.current.get(id) !== index);
+            if (changed.length === 0) return;
+            try {
+                await Promise.all(
+                    changed.map(async ({ id, index }) => {
+                        await setCampaignPosition(id, index);
+                        persistedPositionsRef.current.set(id, index);
+                    })
+                );
+            } catch (err) {
+                console.error('Failed to persist campaign order:', err);
+            }
+        }, 500);
     }, []);
 
     // Archive a campaign
@@ -524,6 +604,7 @@ export function useCampaigns(): UseCampaignsReturn {
         restoreCampaign,
         renameCampaign,
         updateCampaign,
+        waitForPendingSaves,
         reorderCampaigns,
         refreshCampaigns: refreshCampaignsVoid,
     };

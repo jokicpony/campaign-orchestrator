@@ -99,6 +99,10 @@ export function PublishWizard({
     const [createdCampaignId, setCreatedCampaignId] = useState<string | null>(null);
     const [publishProgress, setPublishProgress] = useState<PublishProgress | null>(null);
     const abortPublishRef = useRef(false);
+    // Aborts in-flight video readiness polls and Drive transfers when the user stops or closes
+    const publishAbortRef = useRef<AbortController | null>(null);
+    // Set when Drive returns 401 mid-batch so remaining ads fail fast instead of hammering Drive
+    const driveAuthExpiredRef = useRef(false);
     // Set when Meta answers with a rate limit: the batch starts no new ads
     const rateLimitedRef = useRef(false);
     // Incremented on close/unmount so a publish awaiting validateConnections() can't resume after close
@@ -123,7 +127,11 @@ export function PublishWizard({
         setWasOpen(isOpen);
         if (isOpen) setIncludeSent(defaultIncludeSent);
     }
-    useEffect(() => () => { publishSessionRef.current += 1; }, []);
+    useEffect(() => () => {
+        publishSessionRef.current += 1;
+        abortPublishRef.current = true;
+        publishAbortRef.current?.abort();
+    }, []);
 
     const alreadySent = useMemo(() => selectedAds.filter(a => a.lastPublishedAt), [selectedAds]);
     const unsent = useMemo(() => selectedAds.filter(a => !a.lastPublishedAt), [selectedAds]);
@@ -162,6 +170,9 @@ export function PublishWizard({
     );
 
     const updateSettings = useCallback((updates: Partial<WizardSettings>) => {
+        if ('targetType' in updates || 'existingCampaignId' in updates) {
+            recoveredFromNewCampaignRef.current = false;
+        }
         setSettings(prev => ({ ...prev, ...updates }));
     }, []);
 
@@ -316,7 +327,10 @@ export function PublishWizard({
         const ads = adsToPublish;
         if (ads.length === 0) return;
         abortPublishRef.current = false;
+        driveAuthExpiredRef.current = false;
         rateLimitedRef.current = false;
+        publishAbortRef.current?.abort();
+        publishAbortRef.current = new AbortController();
         setIsStopping(false);
         setPublishedAds(ads);
         setSetupError(null);
@@ -513,9 +527,16 @@ export function PublishWizard({
                 const known = transfers.get(key);
                 if (known) return known;
                 const started: Promise<Transfer> = (async (): Promise<Transfer> => {
+                    if (driveAuthExpiredRef.current) {
+                        return { success: false, httpStatus: 401, error: 'Google Drive session expired — reconnect Drive and retry.' };
+                    }
+                    if (abortPublishRef.current) {
+                        return { success: false, error: 'Stopped' };
+                    }
                     const res = await authedFetch('/api/meta/upload/from-drive', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
+                        signal: publishAbortRef.current?.signal,
                         body: JSON.stringify({
                             googleAccessToken: driveAccessToken,
                             adAccountId: metaConnection.selectedAdAccountId,
@@ -524,12 +545,18 @@ export function PublishWizard({
                             fileName,
                         }),
                     });
+                    if (res.status === 401) {
+                        driveAuthExpiredRef.current = true;
+                    }
                     const data = (await res.json().catch(() => ({
                         success: false,
                         error: `Upload request failed (${res.status})`,
                     }))) as Transfer;
                     return { ...data, httpStatus: res.status };
-                })().catch((err): Transfer => ({ success: false, error: err instanceof Error ? err.message : 'Transfer failed' }));
+                })().catch((err): Transfer => ({
+                    success: false,
+                    error: abortPublishRef.current ? 'Stopped' : (err instanceof Error ? err.message : 'Transfer failed'),
+                }));
                 transfers.set(key, started);
                 started.then(result => {
                     if (!result.success) {
@@ -567,9 +594,13 @@ export function PublishWizard({
                         const res = await authedFetch('/api/meta/video-ready', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
+                            signal: publishAbortRef.current?.signal,
                             body: JSON.stringify({ videoIds: [videoId] }),
                         });
                         const data = await res.json().catch(() => ({ error: `Video check failed (${res.status})` }));
+                        if (abortPublishRef.current) {
+                            return { ok: false, stopped: true, data: { error: 'Stopped' } };
+                        }
                         const status = data?.videos?.[0]?.status;
                         if (status === 'ready') return { ok: true };
                         if (status === 'error') return { ok: false, permanent: true, data: { error: 'Video failed processing on Meta' } };
@@ -578,7 +609,12 @@ export function PublishWizard({
                         noteRateLimit(data);
                         return { ok: false, data };
                     }
-                })().catch((err): Readiness => ({ ok: false, data: { error: err instanceof Error ? err.message : 'Video check failed' } }));
+                })().catch((err): Readiness => {
+                    if (abortPublishRef.current) {
+                        return { ok: false, stopped: true, data: { error: 'Stopped' } };
+                    }
+                    return { ok: false, data: { error: err instanceof Error ? err.message : 'Video check failed' } };
+                });
                 readiness.set(videoId, started);
                 started.then(r => {
                     if (!r.ok && !r.permanent && !rateLimitedRef.current) {
@@ -689,7 +725,7 @@ export function PublishWizard({
                                 return null;
                             }
                         },
-                        () => rateLimitedRef.current,
+                        () => rateLimitedRef.current || abortPublishRef.current || driveAuthExpiredRef.current,
                     );
 
                     for (const card of cardsByIndex) {
@@ -697,6 +733,26 @@ export function PublishWizard({
                         orderedCards.push(card);
                         if (card.type === 'image' && card.hash) imageHashes.push(card.hash);
                         if (card.type === 'video' && card.videoId) videoIds.push(card.videoId);
+                    }
+
+                    if (abortPublishRef.current) {
+                        return {
+                            rowId: ad.id,
+                            adName,
+                            success: false,
+                            error: 'Stopped before publishing',
+                            errorDetail: 'You stopped the batch before this ad was published. Publish it again to finish.',
+                        };
+                    }
+
+                    if (driveAuthExpiredRef.current && orderedCards.length < assetsToUpload.length) {
+                        return {
+                            rowId: ad.id,
+                            adName,
+                            success: false,
+                            error: transferError ?? 'Google Drive session expired',
+                            errorDetail: 'Your Google Drive sign-in expired mid-batch. Reconnect Drive and publish the remaining ads.',
+                        };
                     }
 
                     if (rateLimitedRef.current && orderedCards.length < assetsToUpload.length) {
@@ -800,6 +856,16 @@ export function PublishWizard({
                         }
                     }
 
+                    if (abortPublishRef.current) {
+                        return {
+                            rowId: ad.id,
+                            adName,
+                            success: false,
+                            error: 'Stopped before publishing',
+                            errorDetail: 'You stopped the batch before this ad was sent to Meta. Publish it again to finish.',
+                        };
+                    }
+
                     if (rateLimitedRef.current) {
                         return {
                             rowId: ad.id,
@@ -813,7 +879,7 @@ export function PublishWizard({
                     const selectedPage = metaConnection.pages?.find(p => p.id === metaConnection.selectedPageId);
                     let publishData;
                     for (let ask = 0; ; ask++) {
-                        if (ask > 0 && (abortPublishRef.current || rateLimitedRef.current)) {
+                        if (abortPublishRef.current || (ask > 0 && rateLimitedRef.current)) {
                             break;
                         }
                         const publishRes = await authedFetch('/api/meta/publish/ad', {
@@ -932,11 +998,20 @@ export function PublishWizard({
                 ads,
                 PUBLISH_CONCURRENCY,
                 publishOneAd,
-                () => abortPublishRef.current || rateLimitedRef.current,
+                () => abortPublishRef.current || rateLimitedRef.current || driveAuthExpiredRef.current,
             );
             settled.forEach((r, i) => {
                 if (r) results.push(r);
-                else if (rateLimitedRef.current && !abortPublishRef.current) {
+                else if (driveAuthExpiredRef.current && !abortPublishRef.current) {
+                    const ad = ads[i];
+                    results.push({
+                        rowId: ad.id,
+                        adName: ad.generatedAdName || ad.angleName || `Ad ${ad.id.slice(0, 6)}`,
+                        success: false,
+                        error: 'Not started: Google Drive session expired',
+                        errorDetail: 'Your Google Drive sign-in expired mid-batch. Reconnect Drive and publish the remaining ads.',
+                    });
+                } else if (rateLimitedRef.current && !abortPublishRef.current) {
                     const ad = ads[i];
                     results.push({
                         rowId: ad.id,
@@ -1012,6 +1087,9 @@ export function PublishWizard({
         setCampaignTokenValues({});
         setLastPushedCampaignName('');
         abortPublishRef.current = false;
+        driveAuthExpiredRef.current = false;
+        publishAbortRef.current?.abort();
+        publishAbortRef.current = null;
         rateLimitedRef.current = false;
         recoveredFromNewCampaignRef.current = false;
         onClose();
@@ -1167,7 +1245,11 @@ export function PublishWizard({
                         <div className="flex items-center gap-3">
                             {isPublishing && !publishResults && (
                                 <button
-                                    onClick={() => { abortPublishRef.current = true; setIsStopping(true); }}
+                                    onClick={() => {
+                                        abortPublishRef.current = true;
+                                        publishAbortRef.current?.abort();
+                                        setIsStopping(true);
+                                    }}
                                     disabled={isStopping}
                                     className="flex items-center gap-2 px-4 py-2 rounded-lg bg-red-500/20 text-red-400 border border-red-500/30 hover:bg-red-500/30 hover:text-red-300 transition-colors font-medium text-sm disabled:opacity-60"
                                 >

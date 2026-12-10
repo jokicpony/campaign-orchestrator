@@ -13,6 +13,7 @@ const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 // bigger videos go through the transcode function, which works from disk.
 const MAX_IMAGE_BYTES = 30 * 1024 * 1024;
 const MAX_DIRECT_VIDEO_BYTES = 200 * 1024 * 1024;
+const MAX_DIRECT_VIDEO_WITH_TRANSCODER_BYTES = 60 * 1024 * 1024;
 // The route has 300 s (maxDuration); stop waiting on the function a little
 // before, so the person gets a real message instead of a cut-off request.
 const TRANSCODE_WAIT_MS = 285_000;
@@ -73,87 +74,102 @@ export async function POST(request: NextRequest) {
                 `${DRIVE_API_BASE}/files/${driveFileId}?fields=size&supportsAllDrives=true`,
                 {
                     headers: { Authorization: `Bearer ${googleAccessToken}` },
-                    signal: AbortSignal.timeout(15_000),
+                    signal: AbortSignal.any([request.signal, AbortSignal.timeout(15_000)]),
                 },
             );
 
-            if (metadataRes.ok) {
-                const metadata = await metadataRes.json().catch(() => null);
-                const fileSize = parseInt(metadata?.size || '0', 10);
-
-                if (fileSize > TRANSCODE_THRESHOLD) {
-                    // Never send user tokens to the transcode function without a configured API key.
-                    if (!transcodeApiKey) {
-                        logger.error('upload', 'VIDEO_TRANSCODE_FUNCTION_URL is set without TRANSCODE_API_KEY');
-                        return NextResponse.json(
-                            { error: 'Large-video transcoding is misconfigured on the server (missing TRANSCODE_API_KEY).' },
-                            { status: 503 }
-                        );
-                    }
-
-                    logger.info('upload', 'Large video: routing to transcode function (skipping local download)', {
-                        driveFileId, fileName, fileSize,
-                    });
-
-                    let functionRes: Response;
-                    try {
-                        functionRes = await fetch(transcodeFunctionUrl, {
-                            method: 'POST',
-                            headers: {
-                                'Content-Type': 'application/json',
-                                'x-api-key': transcodeApiKey,
-                            },
-                            body: JSON.stringify({
-                                googleAccessToken, metaAccessToken, adAccountId, driveFileId, fileName,
-                            }),
-                            signal: AbortSignal.timeout(TRANSCODE_WAIT_MS),
-                        });
-                    } catch (err) {
-                        if ((err as Error)?.name !== 'TimeoutError') throw err;
-                        logger.error('upload', 'Transcode function took too long', { driveFileId, fileSize });
-                        return NextResponse.json(
-                            { error: 'This video is taking longer than 5 minutes to convert. It may still reach Meta; check Ads Manager → Media before publishing it again, or export a smaller file.' },
-                            { status: 504 }
-                        );
-                    }
-
-                    const functionData = await functionRes.json().catch(() => ({
-                        success: false,
-                        error: `Transcode function answered ${functionRes.status}`,
-                    }));
-
-                    if (!functionRes.ok || !functionData.success) {
-                        logger.error('upload', 'Transcode function error', {
-                            error: functionData.error,
-                            errorCode: functionData.errorCode,
-                            details: functionData.details,
-                            status: functionRes.status,
-                        });
-                        return NextResponse.json(
-                            {
-                                error: functionData.error || 'Video transcoding failed',
-                                ...(functionData.errorCode !== undefined && { errorCode: functionData.errorCode }),
-                                ...(functionData.details && { details: functionData.details }),
-                            },
-                            { status: functionRes.status || 500 }
-                        );
-                    }
-
-                    logger.info('upload', 'Transcode + upload success', {
-                        driveFileId, videoId: functionData.videoId,
-                        originalSize: functionData.originalSize,
-                        transcodedSize: functionData.transcodedSize,
-                    });
-
-                    return NextResponse.json({
-                        success: true,
-                        type: 'video',
-                        videoId: functionData.videoId,
-                        status: 'processing',
-                    });
-                }
+            if (!metadataRes.ok) {
+                await metadataRes.body?.cancel().catch(() => {});
+                logger.error('upload', 'Drive metadata check failed before video routing', {
+                    driveFileId, status: metadataRes.status,
+                });
+                const status = [401, 403, 404].includes(metadataRes.status) ? metadataRes.status : 502;
+                return NextResponse.json(
+                    { error: `Failed to inspect Drive video metadata (${metadataRes.status})` },
+                    { status },
+                );
             }
-            // If metadata check fails or file is small, fall through to normal download path
+
+            const metadata = await metadataRes.json().catch(() => null);
+            const fileSize = parseInt(metadata?.size || '', 10);
+            if (!Number.isFinite(fileSize) || fileSize < 0) {
+                return NextResponse.json(
+                    { error: 'Could not determine Drive video size before upload' },
+                    { status: 502 },
+                );
+            }
+
+            if (fileSize > TRANSCODE_THRESHOLD) {
+                // Never send user tokens to the transcode function without a configured API key.
+                if (!transcodeApiKey) {
+                    logger.error('upload', 'VIDEO_TRANSCODE_FUNCTION_URL is set without TRANSCODE_API_KEY');
+                    return NextResponse.json(
+                        { error: 'Large-video transcoding is misconfigured on the server (missing TRANSCODE_API_KEY).' },
+                        { status: 503 }
+                    );
+                }
+
+                logger.info('upload', 'Large video: routing to transcode function (skipping local download)', {
+                    driveFileId, fileName, fileSize,
+                });
+
+                let functionRes: Response;
+                try {
+                    functionRes = await fetch(transcodeFunctionUrl, {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            'x-api-key': transcodeApiKey,
+                        },
+                        body: JSON.stringify({
+                            googleAccessToken, metaAccessToken, adAccountId, driveFileId, fileName,
+                        }),
+                        signal: AbortSignal.any([request.signal, AbortSignal.timeout(TRANSCODE_WAIT_MS)]),
+                    });
+                } catch (err) {
+                    if ((err as Error)?.name !== 'TimeoutError') throw err;
+                    logger.error('upload', 'Transcode function took too long', { driveFileId, fileSize });
+                    return NextResponse.json(
+                        { error: 'This video is taking longer than 5 minutes to convert. It may still reach Meta; check Ads Manager → Media before publishing it again, or export a smaller file.' },
+                        { status: 504 }
+                    );
+                }
+
+                const functionData = await functionRes.json().catch(() => ({
+                    success: false,
+                    error: `Transcode function answered ${functionRes.status}`,
+                }));
+
+                if (!functionRes.ok || !functionData.success) {
+                    logger.error('upload', 'Transcode function error', {
+                        error: functionData.error,
+                        errorCode: functionData.errorCode,
+                        details: functionData.details,
+                        status: functionRes.status,
+                    });
+                    return NextResponse.json(
+                        {
+                            error: functionData.error || 'Video transcoding failed',
+                            ...(functionData.errorCode !== undefined && { errorCode: functionData.errorCode }),
+                            ...(functionData.details && { details: functionData.details }),
+                        },
+                        { status: functionRes.status || 500 }
+                    );
+                }
+
+                logger.info('upload', 'Transcode + upload success', {
+                    driveFileId, videoId: functionData.videoId,
+                    originalSize: functionData.originalSize,
+                    transcodedSize: functionData.transcodedSize,
+                });
+
+                return NextResponse.json({
+                    success: true,
+                    type: 'video',
+                    videoId: functionData.videoId,
+                    status: 'processing',
+                });
+            }
         }
 
         // Step 1: Download file from Google Drive (images + small videos)
@@ -165,7 +181,7 @@ export async function POST(request: NextRequest) {
                 headers: {
                     Authorization: `Bearer ${googleAccessToken}`,
                 },
-                signal: AbortSignal.timeout(120_000),
+                signal: AbortSignal.any([request.signal, AbortSignal.timeout(120_000)]),
             }
         );
 
@@ -180,7 +196,8 @@ export async function POST(request: NextRequest) {
 
         // Step 2: Stream into memory while enforcing byte cap incrementally
         const contentType = driveResponse.headers.get('content-type') || 'application/octet-stream';
-        const maxBytes = assetType === 'image' ? MAX_IMAGE_BYTES : MAX_DIRECT_VIDEO_BYTES;
+        const maxVideoBytes = transcodeFunctionUrl ? MAX_DIRECT_VIDEO_WITH_TRANSCODER_BYTES : MAX_DIRECT_VIDEO_BYTES;
+        const maxBytes = assetType === 'image' ? MAX_IMAGE_BYTES : maxVideoBytes;
         const declared = Number(driveResponse.headers.get('content-length') || 0);
         const fileBuffer = await readResponseBytes(driveResponse, maxBytes);
         if (!fileBuffer) {
@@ -270,7 +287,9 @@ export async function POST(request: NextRequest) {
 
             logger.debug('upload', 'Video direct upload (no transcode)', { contentType, inferred: videoMimeType, fileName });
 
-            const blob = new Blob([new Uint8Array(fileBuffer)], { type: videoMimeType });
+            // Zero-copy view over the Buffer's backing ArrayBuffer avoids doubling peak RAM
+            const view = new Uint8Array(fileBuffer.buffer as ArrayBuffer, fileBuffer.byteOffset, fileBuffer.byteLength);
+            const blob = new Blob([view], { type: videoMimeType });
             formData.append('source', blob, fileName || 'video.mp4');
 
             const metaResponse = await fetch(

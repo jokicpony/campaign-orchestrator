@@ -57,37 +57,6 @@ export async function GET(request: NextRequest) {
             return NextResponse.json({ error: 'Invalid fileId' }, { status: 400 });
         }
 
-        // First, get file metadata for content type and size
-        const metaResponse = await fetch(
-            `${DRIVE_API_BASE}/files/${fileId}?fields=mimeType,size&supportsAllDrives=true`,
-            {
-                headers: { Authorization: `Bearer ${token}` },
-                signal: AbortSignal.timeout(15_000),
-            }
-        );
-
-        if (!metaResponse.ok) {
-            if (metaResponse.status === 401) {
-                return NextResponse.json(
-                    { error: 'Drive token expired' },
-                    { status: 401 }
-                );
-            }
-            return NextResponse.json(
-                { error: `Drive API error: ${metaResponse.status}` },
-                { status: metaResponse.status }
-            );
-        }
-
-        const metadata = await metaResponse.json();
-        // Serve only media types. Anything else (an HTML or SVG file someone
-        // put in Drive) must never render as a page on the app's own origin.
-        const mimeType = typeof metadata.mimeType === 'string' && metadata.mimeType ? metadata.mimeType : 'video/mp4';
-        const contentType = mimeType.startsWith('video/') || /^image\/(jpeg|png|gif|webp)$/.test(mimeType)
-            ? mimeType
-            : 'application/octet-stream';
-        const fileSize = parseInt(metadata.size || '0', 10);
-
         // Build headers for the Drive download request
         const driveHeaders: Record<string, string> = {
             Authorization: `Bearer ${token}`,
@@ -99,17 +68,63 @@ export async function GET(request: NextRequest) {
             driveHeaders['Range'] = rangeHeader;
         }
 
-        // Fetch actual video content
+        // Only serve media types. Anything else (an HTML or SVG file someone
+        // put in Drive) must never render as a page on the app's own origin.
+        const safeMediaType = (raw: string | null | undefined): string => {
+            const clean = (raw || '').split(';')[0].trim().toLowerCase();
+            return clean.startsWith('video/') || /^image\/(jpeg|png|gif|webp)$/.test(clean)
+                ? clean
+                : 'application/octet-stream';
+        };
+
+        let contentType = 'application/octet-stream';
+        let fileSize = 0;
+
+        // Skip redundant Drive metadata pre-fetch on Range chunk requests;
+        // validate Content-Type from the media response itself.
+        if (!rangeHeader) {
+            const metaResponse = await fetch(
+                `${DRIVE_API_BASE}/files/${fileId}?fields=mimeType,size&supportsAllDrives=true`,
+                {
+                    headers: { Authorization: `Bearer ${token}` },
+                    signal: AbortSignal.any([request.signal, AbortSignal.timeout(15_000)]),
+                }
+            );
+
+            if (!metaResponse.ok) {
+                if (metaResponse.status === 401) {
+                    return NextResponse.json(
+                        { error: 'Drive token expired' },
+                        { status: 401 }
+                    );
+                }
+                return NextResponse.json(
+                    { error: `Drive API error: ${metaResponse.status}` },
+                    { status: metaResponse.status }
+                );
+            }
+
+            const metadata = await metaResponse.json();
+            contentType = safeMediaType(typeof metadata.mimeType === 'string' ? metadata.mimeType : 'video/mp4');
+            fileSize = parseInt(metadata.size || '0', 10);
+        }
+
+        // Fetch actual video content — forward request.signal so cancelling hover/scrub kills upstream Drive stream
         const videoResponse = await fetch(
             `${DRIVE_API_BASE}/files/${fileId}?alt=media&supportsAllDrives=true`,
-            { headers: driveHeaders }
+            { headers: driveHeaders, signal: request.signal }
         );
 
         if (!videoResponse.ok && videoResponse.status !== 206) {
+            await videoResponse.body?.cancel().catch(() => {});
             return NextResponse.json(
                 { error: `Failed to stream video: ${videoResponse.status}` },
                 { status: videoResponse.status }
             );
+        }
+
+        if (rangeHeader) {
+            contentType = safeMediaType(videoResponse.headers.get('content-type'));
         }
 
         // Build response headers

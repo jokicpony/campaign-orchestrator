@@ -112,10 +112,18 @@ export interface PublishProgress {
     currentStep: 'campaign' | 'adSet' | 'assets' | 'ads' | 'complete' | 'stopped';
     campaignStatus: 'pending' | 'in-progress' | 'done' | 'error';
     adSetStatus: 'pending' | 'in-progress' | 'done' | 'error';
+    assetsStatus?: 'pending' | 'in-progress' | 'done' | 'stopped';
+    mediaTotal?: number;
+    mediaCompleted?: number;
+    currentMediaName?: string;
+    currentMediaType?: 'video' | 'image';
     adsTotal: number;
     adsCompleted: number;
     adsInFlight?: number;
     currentAdName?: string;
+    currentAdStage?: 'checking-video' | 'creating-ad' | 'renaming';
+    /** Meta usage (% of the ad account's limit) the batch is waiting to drain, while pacing */
+    pacingPct?: number;
 }
 
 export const ALL_ENHANCEMENTS_ON: CreativeEnhancements = {

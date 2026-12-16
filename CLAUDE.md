@@ -80,8 +80,9 @@ src/
     copyType.ts    — headline (blue) / primary text (orange) colors, used everywhere copy shows
   lib/
     meta/          — metaGraph (Graph client + errors), constants (API version), adCreatives (creative specs),
-                     publishHelpers (upload/ready/rename), multiMedia (stacks + payload), topCopy (Top performers)
-    server/        — verifyAuth, metaAuth, metaTokenStore, gcpFirestore, safeFetch (public pages only),
+                     publishHelpers (upload/ready/rename), multiMedia (stacks + payload), topCopy (Top performers),
+                     videoChecker (a batch's video waits), metaUsage (rate-limit headers), metaPacer (batch pacing)
+    server/        — verifyAuth, metaAuth, metaTokenStore, metaVideo, metaUsage, gcpFirestore, safeFetch (public pages only),
                      streamBody, videoProxySession, oauthState, ids, aiUsage, campaignCleanup
     firebase/      — client Firestore + settings + thumbnail cache
     google/        — Drive listing and helpers
@@ -97,7 +98,8 @@ scripts/           — test-multi-media.mts, test-ad-creatives.mts,
                      test-security-primitives.mts, test-copywriter.mts,
                      test-top-performers.mts, test-request-ids.mts,
                      test-active-palette.mts, test-campaign-retention.mts,
-                     test-row-issues.mts, test-row-sync.mts (npm test),
+                     test-row-issues.mts, test-row-sync.mts,
+                     test-meta-calls.mts (npm test),
                      migrate-rows-to-subcollection.mjs (optional legacy backfill),
                      probe-multi-media.mts (live Meta probe)
 firestore.rules    — client access rules + team allowlist (deploy by hand)
@@ -134,7 +136,7 @@ storage.rules      — thumbnail-cache rules, same allowlist (deploy by hand)
 npm run dev     # dev server (http://localhost:3000)
 npm run build   # production build
 npm run lint    # ESLint
-npm test        # 10 offline test suites (Node 22.6+)
+npm test        # 11 offline test suites (Node 22.6+)
 npx firebase-tools deploy --only firestore:rules,storage --project <your-project-id>
 node --experimental-strip-types --no-warnings scripts/probe-multi-media.mts <cmd> --from-firestore <name>
                 # live Meta probe — validate/matrix create nothing; create makes one PAUSED ad

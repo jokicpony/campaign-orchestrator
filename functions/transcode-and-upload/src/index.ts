@@ -47,6 +47,12 @@ interface MetaErrorEnvelope {
     fbtrace_id?: string;
 }
 
+interface MetaUsageReading {
+    pct: number;
+    tier?: string;
+    regainMinutes?: number;
+}
+
 interface TranscodeResponse {
     success: boolean;
     videoId?: string;
@@ -56,19 +62,73 @@ interface TranscodeResponse {
     details?: MetaErrorEnvelope;
     originalSize?: number;
     transcodedSize?: number;
+    metaUsage?: MetaUsageReading;
 }
 
 class MetaUploadError extends Error {
     readonly code?: number;
     readonly httpStatus: number;
     readonly details?: MetaErrorEnvelope;
-    constructor(message: string, httpStatus: number, details?: MetaErrorEnvelope) {
+    readonly metaUsage?: MetaUsageReading;
+    constructor(message: string, httpStatus: number, details?: MetaErrorEnvelope, metaUsage?: MetaUsageReading) {
         super(message);
         this.name = 'MetaUploadError';
         this.httpStatus = httpStatus;
         this.code = details?.code;
         this.details = details;
+        this.metaUsage = metaUsage;
     }
+}
+
+function readMetaUsageHeaders(headers: Headers): MetaUsageReading | null {
+    const parseJson = (name: string): unknown => {
+        const raw = headers.get(name);
+        if (!raw) return undefined;
+        try { return JSON.parse(raw); } catch { return undefined; }
+    };
+    const num = (v: unknown): number | undefined => {
+        const n = typeof v === 'string' ? Number(v) : v;
+        return typeof n === 'number' && Number.isFinite(n) ? n : undefined;
+    };
+    const account = parseJson('x-ad-account-usage') as Record<string, unknown> | undefined;
+    const buc = parseJson('x-business-use-case-usage') as Record<string, unknown> | undefined;
+    const app = parseJson('x-app-usage') as Record<string, unknown> | undefined;
+    if (!account && !buc && !app) return null;
+
+    const pcts: number[] = [];
+    let tier: string | undefined;
+    let regainMinutes: number | undefined;
+    if (account && typeof account === 'object') {
+        const p = num(account.acc_id_util_pct);
+        if (p !== undefined) pcts.push(p);
+        if (typeof account.ads_api_access_tier === 'string') tier = account.ads_api_access_tier;
+    }
+    if (buc && typeof buc === 'object') {
+        for (const entries of Object.values(buc)) {
+            if (!Array.isArray(entries)) continue;
+            for (const e of entries as Array<Record<string, unknown>>) {
+                if (!e || typeof e !== 'object') continue;
+                for (const key of ['call_count', 'total_cputime', 'total_time']) {
+                    const p = num(e[key]);
+                    if (p !== undefined) pcts.push(p);
+                }
+                const regain = num(e.estimated_time_to_regain_access);
+                if (regain !== undefined && regain > 0) regainMinutes = Math.max(regainMinutes ?? 0, regain);
+                if (!tier && typeof e.ads_api_access_tier === 'string') tier = e.ads_api_access_tier;
+            }
+        }
+    }
+    if (app && typeof app === 'object') {
+        for (const key of ['call_count', 'total_cputime', 'total_time']) {
+            const p = num(app[key]);
+            if (p !== undefined) pcts.push(p);
+        }
+    }
+    return {
+        pct: Math.round((pcts.length ? Math.max(...pcts) : 0) * 10) / 10,
+        ...(tier && { tier }),
+        ...(regainMinutes !== undefined && { regainMinutes }),
+    };
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -234,7 +294,7 @@ async function uploadToMeta(
     metaAccessToken: string,
     adAccountId: string,
     fileName?: string,
-): Promise<string> {
+): Promise<{ videoId: string; metaUsage?: MetaUsageReading }> {
     const fileSize = statSync(filePath).size;
     const uploadName = fileName ? fileName.replace(/\.[^.]+$/, '.mp4') : 'video.mp4';
     log('upload', 'Starting Meta upload (chunked)', { adAccountId, fileName: uploadName, fileSize });
@@ -248,6 +308,15 @@ async function uploadToMeta(
         error?: MetaErrorEnvelope;
     };
 
+    let peakUsage: MetaUsageReading | undefined;
+    const recordUsage = (headers: Headers) => {
+        const reading = readMetaUsageHeaders(headers);
+        if (!reading) return;
+        if (!peakUsage || reading.pct >= peakUsage.pct) {
+            peakUsage = { ...reading, tier: reading.tier ?? peakUsage?.tier };
+        }
+    };
+
     const call = async (fields: Record<string, string | Blob>): Promise<Phase> => {
         const form = new FormData();
         for (const [k, v] of Object.entries(fields)) form.append(k, v);
@@ -257,13 +326,15 @@ async function uploadToMeta(
             body: form,
             signal: AbortSignal.timeout(120_000),
         });
+        recordUsage(res.headers);
         const data = (await res.json().catch(() => null)) as Phase | null;
         if (!res.ok || !data || data.error) {
-            log('upload', 'Meta upload error', { phase: fields.upload_phase, status: res.status, error: data?.error });
+            log('upload', 'Meta upload error', { phase: fields.upload_phase, status: res.status, error: data?.error, metaUsage: peakUsage });
             throw new MetaUploadError(
                 data?.error?.message || `Meta upload failed (${fields.upload_phase}, HTTP ${res.status})`,
                 res.status || 502,
                 data?.error,
+                peakUsage,
             );
         }
         return data;
@@ -326,8 +397,8 @@ async function uploadToMeta(
     }
 
     await call({ upload_phase: 'finish', upload_session_id: sessionId, title: uploadName });
-    log('upload', 'Meta upload success', { videoId });
-    return videoId;
+    log('upload', 'Meta upload success', { videoId, metaUsage: peakUsage });
+    return { videoId, metaUsage: peakUsage };
 }
 
 /**
@@ -421,7 +492,7 @@ ff.http('transcodeAndUpload', async (req: Request, res: Response) => {
         });
 
         // 3. Upload to Meta
-        const videoId = await uploadToMeta(outputPath, metaAccessToken, adAccountId, fileName);
+        const { videoId, metaUsage } = await uploadToMeta(outputPath, metaAccessToken, adAccountId, fileName);
 
         const response: TranscodeResponse = {
             success: true,
@@ -429,21 +500,23 @@ ff.http('transcodeAndUpload', async (req: Request, res: Response) => {
             status: 'processing',
             originalSize,
             transcodedSize,
+            ...(metaUsage && { metaUsage }),
         };
 
-        log('complete', `Job ${jobId}: success`, { videoId });
+        log('complete', `Job ${jobId}: success`, { videoId, metaUsage });
         res.status(200).json(response);
 
     } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         const metaErr = error instanceof MetaUploadError ? error : null;
-        log('error', `Job ${jobId}: failed`, { error: message, errorCode: metaErr?.code, details: metaErr?.details });
+        log('error', `Job ${jobId}: failed`, { error: message, errorCode: metaErr?.code, details: metaErr?.details, metaUsage: metaErr?.metaUsage });
 
         const response: TranscodeResponse = {
             success: false,
             error: message,
             ...(metaErr?.code !== undefined && { errorCode: metaErr.code }),
             ...(metaErr?.details && { details: metaErr.details }),
+            ...(metaErr?.metaUsage && { metaUsage: metaErr.metaUsage }),
         };
 
         res.status(metaErr?.httpStatus ?? 500).json(response);

@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect, useEffectEvent, useRef, useMemo } from 'react';
 import { authedFetch } from '@/lib/api/authedFetch';
+import { noteUsageFromResponse } from '@/lib/meta/metaPacer';
 import { Building2, Plus, Loader2, Activity, Tag } from 'lucide-react';
 import { WizardSettings, CampaignType, deriveAdSetDefaults } from './index';
 import { MetaConnection } from '@/lib/meta/types';
@@ -58,6 +59,7 @@ async function fetchMetaList<T>(path: string, body: object, field: string): Prom
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body),
         });
+        noteUsageFromResponse(res);
         const data = await res.json().catch(() => ({}));
         if (res.ok) return { items: data[field] || [] };
         console.error(`[${path}] API returned error:`, {

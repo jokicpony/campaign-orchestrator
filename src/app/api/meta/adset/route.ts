@@ -10,6 +10,7 @@ import { requireMetaToken } from '@/lib/server/metaAuth';
 import { metaErrorResponse, metaGraphRequest } from '@/lib/server/metaGraph';
 import { logger, serializeError, serializeMetaError } from '@/lib/logger';
 import { DEFAULT_AGE_MIN, DEFAULT_TARGET_COUNTRIES } from '@/lib/config/deployment';
+import { withMetaUsage } from '@/lib/server/metaUsage';
 
 // Special ad categories under Meta's housing/employment/financial rules: no
 // age or gender targeting, and an explicit targeting_automation.advantage_audience.
@@ -29,7 +30,7 @@ function clampAge(value: unknown, fallback: number): number {
     return Math.min(65, Math.max(13, n));
 }
 
-export async function POST(request: NextRequest) {
+export const POST = withMetaUsage(async (request: NextRequest) => {
     const authed = await requireAuth(request);
     if (authed instanceof NextResponse) return authed;
 
@@ -173,4 +174,4 @@ export async function POST(request: NextRequest) {
         logger.error('adset', 'Creation error', { error: serializeError(error) });
         return NextResponse.json({ error: 'Failed to create ad set' }, { status: 500 });
     }
-}
+});

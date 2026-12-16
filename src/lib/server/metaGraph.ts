@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { GRAPH_API_BASE } from '@/lib/meta/constants';
+import { noteMetaUsage } from './metaUsage';
 
 export interface MetaGraphErrorEnvelope {
     message?: string;
@@ -47,6 +48,7 @@ export async function metaGraphRequest<T = Record<string, unknown>>(
         signal: AbortSignal.timeout(options?.timeoutMs ?? 30_000),
     });
     const data = (await response.json().catch(() => ({}))) as T & { error?: MetaGraphErrorEnvelope };
+    noteMetaUsage(response, `${method} ${cleanPath.split('?')[0]}`, !response.ok || !!data.error);
     return {
         ok: response.ok && !data.error,
         status: response.status,

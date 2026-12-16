@@ -10,8 +10,9 @@ import { requireMetaToken } from '@/lib/server/metaAuth';
 import { metaErrorResponse, metaGraphRequest } from '@/lib/server/metaGraph';
 import { logger, serializeError, serializeMetaError } from '@/lib/logger';
 import { DEFAULT_TARGET_COUNTRIES } from '@/lib/config/deployment';
+import { withMetaUsage } from '@/lib/server/metaUsage';
 
-export async function POST(request: NextRequest) {
+export const POST = withMetaUsage(async (request: NextRequest) => {
     const authed = await requireAuth(request);
     if (authed instanceof NextResponse) return authed;
 
@@ -107,4 +108,4 @@ export async function POST(request: NextRequest) {
         logger.error('campaign', 'Creation error', { error: serializeError(error) });
         return NextResponse.json({ error: 'Failed to create campaign' }, { status: 500 });
     }
-}
+});

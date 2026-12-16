@@ -20,6 +20,7 @@ import {
 import { logger, serializeError } from '@/lib/logger';
 import { GRAPH_API_BASE } from './constants';
 import { isMetaRateLimit } from './rateLimit';
+import { noteMetaUsage } from '@/lib/server/metaUsage';
 
 const MAX_GRAPH_PAGES = 50;
 
@@ -98,6 +99,7 @@ async function graphFetch<T>(
     });
 
     const data = await response.json().catch(() => null);
+    noteMetaUsage(response, url.replace(GRAPH_API_BASE, '').split('?')[0], !response.ok || isMetaError(data));
 
     if (isMetaError(data)) {
         logger.error('meta', 'API Error', { error: data.error });

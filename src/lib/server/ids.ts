@@ -18,3 +18,29 @@ export function isMetaId(value: unknown): value is string {
 export function isDriveFileId(value: unknown): value is string {
     return typeof value === 'string' && DRIVE_FILE_ID.test(value);
 }
+
+/**
+ * Video thumbnails the wizard already read from Meta (`video-ready`), sent
+ * back with the publish request so the route doesn't read each video again.
+ * Only https URLs on Meta's CDN (`*.fbcdn.net`) for valid video ids are kept;
+ * anything else is dropped and the route checks that video itself.
+ */
+export function pickMetaThumbnails(value: unknown): Map<string, string> {
+    const picked = new Map<string, string>();
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return picked;
+    for (const [videoId, url] of Object.entries(value as Record<string, unknown>)) {
+        if (!isMetaId(videoId) || videoId.startsWith('act_') || typeof url !== 'string' || url.length > 2000) continue;
+        let parsed: URL;
+        try {
+            parsed = new URL(url);
+        } catch {
+            continue;
+        }
+        const host = parsed.hostname.toLowerCase();
+        if (parsed.protocol === 'https:' && !parsed.username && !parsed.password && !parsed.port
+            && (host === 'fbcdn.net' || host.endsWith('.fbcdn.net'))) {
+            picked.set(videoId, url);
+        }
+    }
+    return picked;
+}

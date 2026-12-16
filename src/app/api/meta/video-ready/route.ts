@@ -1,10 +1,14 @@
 /**
- * API Route: wait for Meta to finish processing videos.
+ * API Route: ask Meta once whether videos have finished processing.
  *
- * The wizard calls this once per video per batch, before publishing the ads
- * that use it, so ten ads on one video wait on one poll loop instead of ten
- * (each poll counts toward Meta's per-user request limit). The publish route
- * still checks each video, but by then one call finds it ready.
+ * The wizard's batch checker (`src/lib/meta/videoChecker.ts`) calls this for
+ * one video per tick and does the waiting itself, so a batch's wait costs
+ * about one Graph call per tick plus one per video. Until Dec 2026 this route
+ * polled each video for up to 4 minutes, and the wizard waited on every
+ * video at once: a 10-video Multi-Media ad spent about 100 calls waiting,
+ * enough to trip Meta's Ads Management limit (code 17) on the Development
+ * tier. A ready video comes back with its thumbnail, which the wizard sends
+ * on to the publish route so it doesn't read the video again.
  */
 import { NextRequest, NextResponse } from 'next/server';
 import crypto from 'crypto';
@@ -12,15 +16,16 @@ import { requireAuth } from '@/lib/server/verifyAuth';
 import { requireMetaToken } from '@/lib/server/metaAuth';
 import { isMetaId } from '@/lib/server/ids';
 import { MetaGraphError } from '@/lib/meta/client';
-import { waitForVideoReady } from '@/lib/server/metaVideo';
+import { checkVideoOnce } from '@/lib/server/metaVideo';
 import { logger, serializeError } from '@/lib/logger';
+import { withMetaUsage } from '@/lib/server/metaUsage';
 
-// Polls for up to 4 minutes (VIDEO_WAIT_MS); needs Vercel Pro, like publish
-export const maxDuration = 300;
+// Two Graph calls at most per video (status, thumbnails), 30 s each
+export const maxDuration = 90;
 
 const MAX_VIDEOS = 10;
 
-export async function POST(request: NextRequest) {
+export const POST = withMetaUsage(async (request: NextRequest) => {
     const authed = await requireAuth(request);
     if (authed instanceof NextResponse) return authed;
 
@@ -36,10 +41,14 @@ export async function POST(request: NextRequest) {
         }
 
         const results = await Promise.all(
-            (videoIds as string[]).map(async id => ({ id, ...(await waitForVideoReady(accessToken, id, sid)) }))
+            (videoIds as string[]).map(async id => ({ id, ...(await checkVideoOnce(accessToken, id, sid, request.signal)) }))
         );
-        return NextResponse.json({ videos: results.map(({ id, status }) => ({ id, status })) });
+        return NextResponse.json({ videos: results.map(({ id, status, thumbnailUrl }) => ({ id, status, thumbnailUrl })) });
     } catch (error) {
+        // The wizard stopped or closed: nobody is listening, so stop quietly
+        if (request.signal.aborted) {
+            return NextResponse.json({ error: 'Stopped', sid }, { status: 499 });
+        }
         if (error instanceof MetaGraphError) {
             // Same envelope shape as the publish route (classifyPublishError)
             return NextResponse.json(
@@ -55,4 +64,4 @@ export async function POST(request: NextRequest) {
         logger.error('publish', 'Video readiness check failed', { sid, error: serializeError(error) });
         return NextResponse.json({ error: 'Video readiness check failed', sid }, { status: 500 });
     }
-}
+});

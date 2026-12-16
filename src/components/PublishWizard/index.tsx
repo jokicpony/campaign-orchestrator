@@ -16,6 +16,8 @@ import { ConnectionStatus } from './ConnectionStatus';
 import { useMetaConnection } from '@/hooks';
 import { useAuth } from '@/components/AuthContext';
 import { isMetaRateLimit, looksRateLimited, RATE_LIMIT_ADVICE } from '@/lib/meta/rateLimit';
+import { createVideoChecker, type VideoCheck } from '@/lib/meta/videoChecker';
+import { createMetaPacer, getRememberedMetaUsage, META_CALL_POINTS, noteUsageFromResponse } from '@/lib/meta/metaPacer';
 import {
     classifyPublishError,
     computeAssetFileName,
@@ -45,11 +47,14 @@ export type {
 } from '@/lib/meta/publishHelpers';
 export { deriveAdSetDefaults };
 
-// How many ads to publish concurrently. Each ad's pipeline (Drive→Meta asset
-// transfers + ad creation, which may wait minutes for Meta to process a video) runs
-// independently, so concurrency overlaps those waits. Kept deliberately low to
-// stay well within Meta/Drive rate limits — safe to raise once proven in prod.
-const PUBLISH_CONCURRENCY = 3;
+// Two-phase batch publish for Meta's Development tier (60 pts / 5 min):
+//   Phase 1: Upload unique videos strictly 1 at a time (so Meta processes
+//            earlier videos in the background for free while later ones upload),
+//            then upload unique images 2 at a time.
+//   Phase 2: Publish ads 1 at a time, using the already-uploaded media.
+const VIDEO_UPLOAD_CONCURRENCY = 1;
+const IMAGE_UPLOAD_CONCURRENCY = 2;
+const PUBLISH_CONCURRENCY = 1;
 
 // A Drive token that runs out mid-batch fails every later upload, so a batch
 // only starts with at least this long left on it.
@@ -58,9 +63,6 @@ const DRIVE_TOKEN_MIN_LEFT_MS = 15 * 60 * 1000;
 // Extra asks when Meta is still processing a video after the route's 4-minute
 // wait, so a large video gets up to about 12 minutes in all.
 const VIDEO_EXTRA_WAITS = 2;
-
-// Assets inside one ad that transfer at once (on top of PUBLISH_CONCURRENCY ads).
-const ASSET_CONCURRENCY = 4;
 
 interface PublishWizardProps {
     isOpen: boolean;
@@ -250,6 +252,7 @@ export function PublishWizard({
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({}),
                 });
+                noteUsageFromResponse(res);
                 const data = await res.json().catch(() => ({}));
                 if (res.status === 503 || data.code === 'TOKEN_STORE_UNAVAILABLE') {
                     metaStoreUnavailable = true;
@@ -331,6 +334,21 @@ export function PublishWizard({
         rateLimitedRef.current = false;
         publishAbortRef.current?.abort();
         publishAbortRef.current = new AbortController();
+        // Paces the batch's Meta calls by Meta's own usage reading, so a big
+        // batch slows down instead of hitting the Development tier's block
+        const pacingSignal = publishAbortRef.current.signal;
+        const pacer = createMetaPacer({
+            stopped: () => abortPublishRef.current || rateLimitedRef.current,
+            wait: ms => new Promise<void>(resolve => {
+                const timer = setTimeout(resolve, ms);
+                pacingSignal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+            }),
+            onPacing: pct => setPublishProgress(prev => prev ? { ...prev, pacingPct: pct ?? undefined } : prev),
+            stoppedBody: () => (abortPublishRef.current
+                ? { success: false, error: 'Stopped' }
+                : { success: false, error: 'Not started: Meta request limit', errorCode: 17 }),
+            initialUsage: getRememberedMetaUsage(),
+        });
         setIsStopping(false);
         setPublishedAds(ads);
         setSetupError(null);
@@ -339,13 +357,119 @@ export function PublishWizard({
         let campaignCreatedId: string | null = null;
         const reportedRowIds = new Set<string>();
 
+        // Pre-plan every ad so Phase 1 knows the exact unique media list up front
+        type PlannedAd = {
+            ad: AdRow;
+            adName: string;
+            destinationUrl: string;
+            callToAction: string;
+            isCarousel: boolean;
+            isMultiMedia: boolean;
+            isSingle: boolean;
+            assetsToUpload: AdRow['assets'];
+            stackOf: Map<number, { index: number; tag?: string; size: number }>;
+            plannedNames: string[];
+            preError?: AdPublishResult;
+        };
+        const plannedAds: PlannedAd[] = ads.map(ad => {
+            const overrides = settings.adOverrides[ad.id] || {};
+            const destinationUrl = (overrides.destinationUrl ?? settings.destinationUrl ?? ad.slots.destinationUrl ?? '').trim();
+            const callToAction = overrides.callToAction || settings.callToAction || ad.callToAction || 'LEARN_MORE';
+            const adName = ad.generatedAdName || ad.angleName || `Ad ${ad.id.slice(0, 6)}`;
+
+            if (!destinationUrl) {
+                return {
+                    ad, adName, destinationUrl, callToAction,
+                    isCarousel: false, isMultiMedia: false, isSingle: false,
+                    assetsToUpload: [], stackOf: new Map(), plannedNames: [],
+                    preError: { rowId: ad.id, adName, success: false, error: 'No destination URL specified' },
+                };
+            }
+            if (!ad.adType) {
+                return {
+                    ad, adName, destinationUrl, callToAction,
+                    isCarousel: false, isMultiMedia: false, isSingle: false,
+                    assetsToUpload: [], stackOf: new Map(), plannedNames: [],
+                    preError: {
+                        rowId: ad.id,
+                        adName,
+                        success: false,
+                        error: 'No ad type picked',
+                        errorDetail: 'Pick an ad type for this row in Build (Multi-Media, Carousel, Single Image or Single Video), then publish it again.',
+                    },
+                };
+            }
+
+            const isCarousel = ad.adType === 'carousel';
+            const isMultiMedia = ad.adType === 'multi_media';
+            const isSingle = isSingleAdType(ad.adType);
+            const assetsToUpload = publishedAssets(ad.adType, ad.assets);
+            const singleTags = isSingle && assetsToUpload.length > 1
+                ? singleAdSizes(assetsToUpload).sizes.map(s => s.variant && VARIANT_FILE_TAGS[s.variant])
+                : [];
+            const stackOf = new Map<number, { index: number; tag?: string; size: number }>();
+            if (isMultiMedia) {
+                buildStacks(assetsToUpload).forEach((stack, index) =>
+                    stack.members.forEach((member, k) => {
+                        const variant = stack.variants[k];
+                        stackOf.set(member, { index, tag: variant && VARIANT_FILE_TAGS[variant], size: stack.members.length });
+                    })
+                );
+            }
+            const plannedNames = assetsToUpload.map((asset, assetIndex) =>
+                computeAssetFileName({
+                    adName,
+                    assetIndex,
+                    totalAssets: assetsToUpload.length,
+                    assetType: asset.type,
+                    originalName: asset.originalName,
+                    stackInfo: stackOf.get(assetIndex),
+                    singleTag: singleTags[assetIndex],
+                })
+            );
+            return { ad, adName, destinationUrl, callToAction, isCarousel, isMultiMedia, isSingle, assetsToUpload, stackOf, plannedNames };
+        });
+
+        type MediaUploadJob = {
+            key: string;
+            driveFileId: string;
+            assetType: 'image' | 'video';
+            fileName: string;
+            displayName: string;
+        };
+        const uniqueMediaMap = new Map<string, MediaUploadJob>();
+        for (const plan of plannedAds) {
+            if (plan.preError) continue;
+            plan.assetsToUpload.forEach((asset, idx) => {
+                if (!asset.driveFileId) return;
+                const key = `${asset.type}:${asset.driveFileId}`;
+                if (!uniqueMediaMap.has(key)) {
+                    uniqueMediaMap.set(key, {
+                        key,
+                        driveFileId: asset.driveFileId,
+                        assetType: asset.type,
+                        fileName: plan.plannedNames[idx],
+                        displayName: asset.name || plan.plannedNames[idx],
+                    });
+                }
+            });
+        }
+        // Upload videos first (1 at a time) so Meta processes earlier videos in
+        // the background while later videos and images finish uploading.
+        const uniqueVideos = [...uniqueMediaMap.values()].filter(m => m.assetType === 'video');
+        const uniqueImages = [...uniqueMediaMap.values()].filter(m => m.assetType === 'image');
+        const mediaTotal = uniqueVideos.length + uniqueImages.length;
+
         // Initialize progress tracking
         const createsAdSet = settings.targetType === 'new' ||
             (settings.targetType === 'existing' && settings.adSetMode === 'new');
         setPublishProgress({
-            currentStep: settings.targetType === 'new' ? 'campaign' : createsAdSet ? 'adSet' : 'ads',
+            currentStep: settings.targetType === 'new' ? 'campaign' : createsAdSet ? 'adSet' : (mediaTotal > 0 ? 'assets' : 'ads'),
             campaignStatus: settings.targetType === 'new' ? 'pending' : 'done',
             adSetStatus: createsAdSet ? 'pending' : 'done',
+            assetsStatus: mediaTotal > 0 ? 'pending' : 'done',
+            mediaTotal,
+            mediaCompleted: 0,
             adsTotal: ads.length,
             adsCompleted: 0,
         });
@@ -383,7 +507,7 @@ export function PublishWizard({
                     adSetStatus: 'in-progress',
                 } : prev);
 
-                const adSetRes = await authedFetch('/api/meta/adset', {
+                const adSetRes = await pacer.run(META_CALL_POINTS.createCampaignOrAdSet, () => authedFetch('/api/meta/adset', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -403,7 +527,7 @@ export function PublishWizard({
                         ageMin: globalSettings.defaultAgeMin,
                         startTime: recovered ? (settings.scheduledStartDate || undefined) : undefined,
                     }),
-                });
+                }));
 
                 const adSetData = await adSetRes.json().catch(() => ({ error: `Ad set request failed (${adSetRes.status})` }));
                 if (!adSetRes.ok || !adSetData.success) {
@@ -415,7 +539,7 @@ export function PublishWizard({
                 targetAdSetId = adSetData.adSetId;
                 setPublishProgress(prev => prev ? {
                     ...prev,
-                    currentStep: 'ads',
+                    currentStep: mediaTotal > 0 ? 'assets' : 'ads',
                     adSetStatus: 'done',
                 } : prev);
             } else if (settings.targetType === 'existing') {
@@ -424,7 +548,7 @@ export function PublishWizard({
                 // NEW CAMPAIGN FLOW: Create campaign and ad set first
                 setPublishProgress(prev => prev ? { ...prev, currentStep: 'campaign', campaignStatus: 'in-progress' } : prev);
 
-                const campaignRes = await authedFetch('/api/meta/campaign', {
+                const campaignRes = await pacer.run(META_CALL_POINTS.createCampaignOrAdSet, () => authedFetch('/api/meta/campaign', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -436,7 +560,7 @@ export function PublishWizard({
                         budgetLevel: settings.budgetLevel,
                         dailyBudget: settings.budgetLevel === 'campaign' ? settings.dailyBudget : undefined,
                     }),
-                });
+                }));
 
                 const campaignData = await campaignRes.json().catch(() => ({ error: `Campaign request failed (${campaignRes.status})` }));
 
@@ -460,7 +584,7 @@ export function PublishWizard({
                 } : prev);
 
                 // Step 2: Create Ad Set
-                const adSetRes = await authedFetch('/api/meta/adset', {
+                const adSetRes = await pacer.run(META_CALL_POINTS.createCampaignOrAdSet, () => authedFetch('/api/meta/adset', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
@@ -480,7 +604,7 @@ export function PublishWizard({
                         ageMin: globalSettings.defaultAgeMin,
                         startTime: settings.scheduledStartDate || undefined,
                     }),
-                });
+                }));
 
                 const adSetData = await adSetRes.json().catch(() => ({ error: `Ad set request failed (${adSetRes.status})` }));
                 if (!adSetRes.ok || !adSetData.success) {
@@ -492,7 +616,7 @@ export function PublishWizard({
 
                 setPublishProgress(prev => prev ? {
                     ...prev,
-                    currentStep: 'ads',
+                    currentStep: mediaTotal > 0 ? 'assets' : 'ads',
                     adSetStatus: 'done'
                 } : prev);
             }
@@ -507,9 +631,7 @@ export function PublishWizard({
             // never leave Drive files renamed; shared files still rename once.
             const renameClaims = new Set<string>();
 
-            // Each Drive file goes to Meta once per batch. Keep 504 timeouts
-            // (transcode may still finish in Cloud Run) and rate-limit failures
-            // cached so another row doesn't spawn duplicate transcode/Meta load.
+            // Each unique Drive file uploads once in Phase 1 before any ad is created.
             type Transfer = {
                 success?: boolean;
                 type?: 'image' | 'video';
@@ -521,54 +643,6 @@ export function PublishWizard({
                 details?: any;
                 httpStatus?: number;
             };
-            const transfers = new Map<string, Promise<Transfer>>();
-            const transferOnce = (driveFileId: string, assetType: 'image' | 'video', fileName: string): Promise<Transfer> => {
-                const key = `${assetType}:${driveFileId}`;
-                const known = transfers.get(key);
-                if (known) return known;
-                const started: Promise<Transfer> = (async (): Promise<Transfer> => {
-                    if (driveAuthExpiredRef.current) {
-                        return { success: false, httpStatus: 401, error: 'Google Drive session expired — reconnect Drive and retry.' };
-                    }
-                    if (abortPublishRef.current) {
-                        return { success: false, error: 'Stopped' };
-                    }
-                    const res = await authedFetch('/api/meta/upload/from-drive', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        signal: publishAbortRef.current?.signal,
-                        body: JSON.stringify({
-                            googleAccessToken: driveAccessToken,
-                            adAccountId: metaConnection.selectedAdAccountId,
-                            driveFileId,
-                            assetType,
-                            fileName,
-                        }),
-                    });
-                    if (res.status === 401) {
-                        driveAuthExpiredRef.current = true;
-                    }
-                    const data = (await res.json().catch(() => ({
-                        success: false,
-                        error: `Upload request failed (${res.status})`,
-                    }))) as Transfer;
-                    return { ...data, httpStatus: res.status };
-                })().catch((err): Transfer => ({
-                    success: false,
-                    error: abortPublishRef.current ? 'Stopped' : (err instanceof Error ? err.message : 'Transfer failed'),
-                }));
-                transfers.set(key, started);
-                started.then(result => {
-                    if (!result.success) {
-                        const keepCached = result.httpStatus === 504
-                            || isMetaRateLimit(result.errorCode ?? result.details?.code)
-                            || looksRateLimited(result.error);
-                        if (!keepCached) transfers.delete(key);
-                    }
-                });
-                return started;
-            };
-
             // eslint-disable-next-line @typescript-eslint/no-explicit-any
             const noteRateLimit = (data: any) => {
                 if (isMetaRateLimit(data?.errorCode ?? data?.details?.code) || looksRateLimited(data?.error)) {
@@ -576,164 +650,157 @@ export function PublishWizard({
                 }
             };
 
-            // Wait for each video once per batch, checking abort/rate-limit between asks.
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            type Readiness = { ok: true } | { ok: false; permanent?: boolean; stopped?: boolean; data: any };
-            const readiness = new Map<string, Promise<Readiness>>();
-            const readyOnce = (videoId: string): Promise<Readiness> => {
-                const known = readiness.get(videoId);
-                if (known) return known;
-                const started = (async (): Promise<Readiness> => {
-                    for (let ask = 0; ; ask++) {
-                        if (rateLimitedRef.current) {
-                            return { ok: false, data: { error: 'Meta request limit' } };
-                        }
-                        if (abortPublishRef.current) {
-                            return { ok: false, stopped: true, data: { error: 'Stopped' } };
-                        }
-                        const res = await authedFetch('/api/meta/video-ready', {
+            const transferResults = new Map<string, Transfer>();
+            const uploadMediaJob = async (job: MediaUploadJob): Promise<void> => {
+                if (abortPublishRef.current || rateLimitedRef.current || driveAuthExpiredRef.current) return;
+                setPublishProgress(prev => prev ? {
+                    ...prev,
+                    currentStep: 'assets',
+                    assetsStatus: 'in-progress',
+                    currentMediaName: job.displayName,
+                    currentMediaType: job.assetType,
+                } : prev);
+
+                let result: Transfer;
+                try {
+                    if (!driveAccessToken) {
+                        result = { success: false, error: 'Google Drive not connected' };
+                    } else {
+                        const points = job.assetType === 'video' ? META_CALL_POINTS.videoUpload : META_CALL_POINTS.upload;
+                        const res = await pacer.run(points, () => authedFetch('/api/meta/upload/from-drive', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
                             signal: publishAbortRef.current?.signal,
-                            body: JSON.stringify({ videoIds: [videoId] }),
-                        });
-                        const data = await res.json().catch(() => ({ error: `Video check failed (${res.status})` }));
-                        if (abortPublishRef.current) {
-                            return { ok: false, stopped: true, data: { error: 'Stopped' } };
+                            body: JSON.stringify({
+                                googleAccessToken: driveAccessToken,
+                                adAccountId: metaConnection.selectedAdAccountId,
+                                driveFileId: job.driveFileId,
+                                assetType: job.assetType,
+                                fileName: job.fileName,
+                            }),
+                        }));
+                        if (res.status === 401) {
+                            driveAuthExpiredRef.current = true;
                         }
-                        const status = data?.videos?.[0]?.status;
-                        if (status === 'ready') return { ok: true };
-                        if (status === 'error') return { ok: false, permanent: true, data: { error: 'Video failed processing on Meta' } };
-                        if (status === 'timeout' && ask < VIDEO_EXTRA_WAITS) continue;
-                        if (status === 'timeout') return { ok: false, data: { error: 'Video is still processing on Meta' } };
-                        noteRateLimit(data);
-                        return { ok: false, data };
+                        const data = (await res.json().catch(() => ({
+                            success: false,
+                            error: `Upload request failed (${res.status})`,
+                        }))) as Transfer;
+                        result = { ...data, httpStatus: res.status };
                     }
-                })().catch((err): Readiness => {
-                    if (abortPublishRef.current) {
-                        return { ok: false, stopped: true, data: { error: 'Stopped' } };
-                    }
-                    return { ok: false, data: { error: err instanceof Error ? err.message : 'Video check failed' } };
-                });
-                readiness.set(videoId, started);
-                started.then(r => {
-                    if (!r.ok && !r.permanent && !rateLimitedRef.current) {
-                        readiness.delete(videoId);
-                    }
-                });
-                return started;
+                } catch (err) {
+                    result = {
+                        success: false,
+                        error: abortPublishRef.current ? 'Stopped' : (err instanceof Error ? err.message : 'Transfer failed'),
+                    };
+                }
+
+                if (!result.success) {
+                    noteRateLimit(result);
+                }
+                transferResults.set(job.key, result);
+                setPublishProgress(prev => prev ? {
+                    ...prev,
+                    mediaCompleted: (prev.mediaCompleted ?? 0) + 1,
+                } : prev);
             };
 
-            // Process each ad — pipelines run concurrently via a bounded pool.
-            const publishOneAd = async (ad: AdRow): Promise<AdPublishResult> => {
+            // ── Phase 1: Upload all unique media (videos serially, then images 2 at a time) ──
+            if (mediaTotal > 0) {
+                setPublishProgress(prev => prev ? {
+                    ...prev,
+                    currentStep: 'assets',
+                    assetsStatus: 'in-progress',
+                    mediaCompleted: 0,
+                } : prev);
+
+                const stopPhase1 = () => abortPublishRef.current || rateLimitedRef.current || driveAuthExpiredRef.current;
+                if (uniqueVideos.length > 0 && !stopPhase1()) {
+                    await runPool(uniqueVideos, VIDEO_UPLOAD_CONCURRENCY, uploadMediaJob, stopPhase1);
+                }
+                if (uniqueImages.length > 0 && !stopPhase1()) {
+                    await runPool(uniqueImages, IMAGE_UPLOAD_CONCURRENCY, uploadMediaJob, stopPhase1);
+                }
+
+                setPublishProgress(prev => prev ? {
+                    ...prev,
+                    assetsStatus: abortPublishRef.current ? 'stopped' : 'done',
+                    currentMediaName: undefined,
+                    currentMediaType: undefined,
+                } : prev);
+            }
+
+            // One video checker for Phase 2: asks Meta about one video per tick
+            // (1 Graph call returning status + thumbnails) and caches answers per batch.
+            const batchSignal = publishAbortRef.current?.signal;
+            const videoChecker = createVideoChecker({
+                stopReason: () => (abortPublishRef.current ? 'stopped' : rateLimitedRef.current ? 'rate-limited' : null),
+                wait: ms => new Promise<void>(resolve => {
+                    const timer = setTimeout(resolve, ms);
+                    batchSignal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+                }),
+                check: async (videoId): Promise<VideoCheck> => {
+                    const res = await pacer.run(META_CALL_POINTS.videoCheck, () => authedFetch('/api/meta/video-ready', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        signal: batchSignal,
+                        body: JSON.stringify({ videoIds: [videoId] }),
+                    }));
+                    const data = await res.json().catch(() => ({ error: `Video check failed (${res.status})` }));
+                    const video = data?.videos?.[0];
+                    if (video?.status === 'ready') return { status: 'ready', thumbnailUrl: video.thumbnailUrl ?? null };
+                    if (video?.status === 'processing') return { status: 'processing' };
+                    if (video?.status === 'error') return { status: 'error' };
+                    noteRateLimit(data);
+                    return { status: 'failed', data, rateLimited: rateLimitedRef.current };
+                },
+            });
+
+            // ── Phase 2: Publish each ad serially using Phase 1's uploaded media ──
+            const publishOneAd = async (plan: PlannedAd): Promise<AdPublishResult> => {
+                const { ad, adName, destinationUrl, callToAction, isCarousel, isMultiMedia, isSingle, assetsToUpload, stackOf, plannedNames, preError } = plan;
                 setPublishProgress(prev => prev ? {
                     ...prev,
                     currentStep: 'ads',
-                    adsInFlight: (prev.adsInFlight ?? 0) + 1,
+                    currentAdName: adName,
+                    currentAdStage: undefined,
+                    adsInFlight: 1,
                 } : prev);
 
                 try {
-                    // Use `??` for destinationUrl override so clearing it doesn't silently fall back
-                    const overrides = settings.adOverrides[ad.id] || {};
-                    const destinationUrl = (overrides.destinationUrl ?? settings.destinationUrl ?? ad.slots.destinationUrl ?? '').trim();
-                    const callToAction = overrides.callToAction || settings.callToAction || ad.callToAction || 'LEARN_MORE';
-                    const adName = ad.generatedAdName || ad.angleName || `Ad ${ad.id.slice(0, 6)}`;
-
-                    if (!destinationUrl) {
-                        return {
-                            rowId: ad.id,
-                            adName,
-                            success: false,
-                            error: 'No destination URL specified',
-                        };
-                    }
-
-                    if (!ad.adType) {
-                        return {
-                            rowId: ad.id,
-                            adName,
-                            success: false,
-                            error: 'No ad type picked',
-                            errorDetail: 'Pick an ad type for this row in Build (Multi-Media, Carousel, Single Image or Single Video), then publish it again.',
-                        };
-                    }
-
-                    const isCarousel = ad.adType === 'carousel';
-                    const isMultiMedia = ad.adType === 'multi_media';
-                    const isSingle = isSingleAdType(ad.adType);
-                    const assetsToUpload = publishedAssets(ad.adType, ad.assets);
+                    if (preError) return preError;
 
                     const imageHashes: string[] = [];
                     const videoIds: string[] = [];
                     const orderedCards: Array<{ type: 'image' | 'video'; name?: string; hash?: string; videoId?: string; width?: number; height?: number; stack?: number }> = [];
-
-                    const singleTags = isSingle && assetsToUpload.length > 1
-                        ? singleAdSizes(assetsToUpload).sizes.map(s => s.variant && VARIANT_FILE_TAGS[s.variant])
-                        : [];
-
-                    const stackOf = new Map<number, { index: number; tag?: string; size: number }>();
-                    if (isMultiMedia) {
-                        buildStacks(assetsToUpload).forEach((stack, index) =>
-                            stack.members.forEach((member, k) => {
-                                const variant = stack.variants[k];
-                                stackOf.set(member, { index, tag: variant && VARIANT_FILE_TAGS[variant], size: stack.members.length });
-                            })
-                        );
-                    }
-
-                    const plannedNames = assetsToUpload.map((asset, assetIndex) =>
-                        computeAssetFileName({
-                            adName,
-                            assetIndex,
-                            totalAssets: assetsToUpload.length,
-                            assetType: asset.type,
-                            originalName: asset.originalName,
-                            stackInfo: stackOf.get(assetIndex),
-                            singleTag: singleTags[assetIndex],
-                        })
-                    );
-
-                    type Card = (typeof orderedCards)[number];
                     let transferError: string | undefined;
                     let transferErrorDetail: string | undefined;
-                    const cardsByIndex = await runPool(
-                        assetsToUpload,
-                        ASSET_CONCURRENCY,
-                        async (asset, assetIndex): Promise<Card | null> => {
-                            try {
-                                if (!asset.driveFileId || !driveAccessToken) {
-                                    console.warn('Asset missing driveFileId or no Drive token:', asset.id);
-                                    return null;
-                                }
-                                const newFileName = plannedNames[assetIndex];
-                                // Transfer Drive → Meta, once per file for the whole batch
-                                const transferData = await transferOnce(asset.driveFileId, asset.type, newFileName);
-                                const stack = stackOf.get(assetIndex)?.index;
-                                if (transferData.success && transferData.type === 'image' && transferData.hash) {
-                                    return { type: 'image', name: asset.name, hash: transferData.hash, ...asset.dimensions, stack };
-                                }
-                                if (transferData.success && transferData.type === 'video' && transferData.videoId) {
-                                    return { type: 'video', name: asset.name, videoId: transferData.videoId, ...asset.dimensions, stack };
-                                }
-                                console.error('Drive-to-Meta transfer failed:', transferData.error);
-                                noteRateLimit(transferData);
-                                transferError ??= rawPublishError(transferData);
-                                transferErrorDetail ??= classifyPublishError(transferData);
-                                return null;
-                            } catch (assetError) {
-                                console.error('Error processing asset:', asset.id, assetError);
-                                return null;
-                            }
-                        },
-                        () => rateLimitedRef.current || abortPublishRef.current || driveAuthExpiredRef.current,
-                    );
 
-                    for (const card of cardsByIndex) {
-                        if (!card) continue;
-                        orderedCards.push(card);
-                        if (card.type === 'image' && card.hash) imageHashes.push(card.hash);
-                        if (card.type === 'video' && card.videoId) videoIds.push(card.videoId);
-                    }
+                    assetsToUpload.forEach((asset, assetIndex) => {
+                        if (!asset.driveFileId) {
+                            console.warn('Asset missing driveFileId:', asset.id);
+                            return;
+                        }
+                        const key = `${asset.type}:${asset.driveFileId}`;
+                        const transferData = transferResults.get(key);
+                        const stack = stackOf.get(assetIndex)?.index;
+                        if (transferData?.success && transferData.type === 'image' && transferData.hash) {
+                            orderedCards.push({ type: 'image', name: asset.name, hash: transferData.hash, ...asset.dimensions, stack });
+                            imageHashes.push(transferData.hash);
+                            return;
+                        }
+                        if (transferData?.success && transferData.type === 'video' && transferData.videoId) {
+                            orderedCards.push({ type: 'video', name: asset.name, videoId: transferData.videoId, ...asset.dimensions, stack });
+                            videoIds.push(transferData.videoId);
+                            return;
+                        }
+                        if (transferData) {
+                            console.error('Drive-to-Meta transfer failed:', transferData.error);
+                            noteRateLimit(transferData);
+                            transferError ??= rawPublishError(transferData);
+                            transferErrorDetail ??= classifyPublishError(transferData);
+                        }
+                    });
 
                     if (abortPublishRef.current) {
                         return {
@@ -828,13 +895,17 @@ export function PublishWizard({
                         };
                     }
 
-                    // Wait for all unique videos on this ad in parallel (once per batch via readyOnce)
+                    // Wait for this ad's videos (most are already ready from Phase 1's background processing).
+                    // Their thumbnails go to the publish route so it doesn't read the videos again.
                     const uniqueVideoIds = [...new Set(videoIds)];
+                    const videoThumbnails: Record<string, string> = {};
                     if (uniqueVideoIds.length > 0) {
-                        const readinessChecks = await Promise.all(uniqueVideoIds.map(readyOnce));
-                        for (const r of readinessChecks) {
+                        setPublishProgress(prev => prev ? { ...prev, currentAdStage: 'checking-video' } : prev);
+                        const readinessChecks = await Promise.all(uniqueVideoIds.map(id => videoChecker.ready(id)));
+                        readinessChecks.forEach((r, i) => {
                             if (!r.ok) noteRateLimit(r.data);
-                        }
+                            else if (r.thumbnailUrl) videoThumbnails[uniqueVideoIds[i]] = r.thumbnailUrl;
+                        });
                         const failedReady = readinessChecks.find(r => !r.ok);
                         if (failedReady && !failedReady.ok && failedReady.stopped) {
                             return {
@@ -876,13 +947,14 @@ export function PublishWizard({
                         };
                     }
 
+                    setPublishProgress(prev => prev ? { ...prev, currentAdStage: 'creating-ad' } : prev);
                     const selectedPage = metaConnection.pages?.find(p => p.id === metaConnection.selectedPageId);
                     let publishData;
                     for (let ask = 0; ; ask++) {
                         if (abortPublishRef.current || (ask > 0 && rateLimitedRef.current)) {
                             break;
                         }
-                        const publishRes = await authedFetch('/api/meta/publish/ad', {
+                        const publishRes = await pacer.run(META_CALL_POINTS.createAd, () => authedFetch('/api/meta/publish/ad', {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({
@@ -904,8 +976,9 @@ export function PublishWizard({
                                 ...(isSingle && orderedCards.length > 1 && { media: orderedCards }),
                                 pixelId: settings.pixelId || '',
                                 enhancements: settings.enhancements,
+                                videoThumbnails,
                             }),
-                        });
+                        }));
                         publishData = await publishRes.json().catch(() => ({
                             success: false,
                             error: `Publish request failed (${publishRes.status})`,
@@ -940,6 +1013,7 @@ export function PublishWizard({
                                 }
                             });
                             if (toRename.length > 0) {
+                                setPublishProgress(prev => prev ? { ...prev, currentAdStage: 'renaming' } : prev);
                                 await Promise.allSettled(
                                     toRename.map(async ({ fileId, newName }) => {
                                         try {
@@ -978,7 +1052,7 @@ export function PublishWizard({
                     console.error('Error publishing ad:', ad.id, adError);
                     return {
                         rowId: ad.id,
-                        adName: ad.generatedAdName || ad.angleName || `Ad ${ad.id.slice(0, 6)}`,
+                        adName,
                         success: false,
                         error: adError instanceof Error ? adError.message : 'Unknown error',
                         errorDetail: 'Publishing failed unexpectedly. Check your connection and try again.',
@@ -986,42 +1060,44 @@ export function PublishWizard({
                 } finally {
                     setPublishProgress(prev => prev ? {
                         ...prev,
-                        adsInFlight: Math.max(0, (prev.adsInFlight ?? 1) - 1),
+                        adsInFlight: 0,
                         adsCompleted: prev.adsCompleted + 1,
                     } : prev);
                 }
             };
 
-            setPublishProgress(prev => prev ? { ...prev, currentStep: 'ads', adsCompleted: 0, adsInFlight: 0 } : prev);
+            if (!abortPublishRef.current) {
+                setPublishProgress(prev => prev ? { ...prev, currentStep: 'ads', adsCompleted: 0, adsInFlight: 0 } : prev);
 
-            const settled = await runPool(
-                ads,
-                PUBLISH_CONCURRENCY,
-                publishOneAd,
-                () => abortPublishRef.current || rateLimitedRef.current || driveAuthExpiredRef.current,
-            );
-            settled.forEach((r, i) => {
-                if (r) results.push(r);
-                else if (driveAuthExpiredRef.current && !abortPublishRef.current) {
-                    const ad = ads[i];
-                    results.push({
-                        rowId: ad.id,
-                        adName: ad.generatedAdName || ad.angleName || `Ad ${ad.id.slice(0, 6)}`,
-                        success: false,
-                        error: 'Not started: Google Drive session expired',
-                        errorDetail: 'Your Google Drive sign-in expired mid-batch. Reconnect Drive and publish the remaining ads.',
-                    });
-                } else if (rateLimitedRef.current && !abortPublishRef.current) {
-                    const ad = ads[i];
-                    results.push({
-                        rowId: ad.id,
-                        adName: ad.generatedAdName || ad.angleName || `Ad ${ad.id.slice(0, 6)}`,
-                        success: false,
-                        error: 'Not started: Meta request limit',
-                        errorDetail: RATE_LIMIT_ADVICE,
-                    });
-                }
-            });
+                const settled = await runPool(
+                    plannedAds,
+                    PUBLISH_CONCURRENCY,
+                    publishOneAd,
+                    () => abortPublishRef.current || rateLimitedRef.current || driveAuthExpiredRef.current,
+                );
+                settled.forEach((r, i) => {
+                    if (r) results.push(r);
+                    else if (driveAuthExpiredRef.current && !abortPublishRef.current) {
+                        const ad = ads[i];
+                        results.push({
+                            rowId: ad.id,
+                            adName: ad.generatedAdName || ad.angleName || `Ad ${ad.id.slice(0, 6)}`,
+                            success: false,
+                            error: 'Not started: Google Drive session expired',
+                            errorDetail: 'Your Google Drive sign-in expired mid-batch. Reconnect Drive and publish the remaining ads.',
+                        });
+                    } else if (rateLimitedRef.current && !abortPublishRef.current) {
+                        const ad = ads[i];
+                        results.push({
+                            rowId: ad.id,
+                            adName: ad.generatedAdName || ad.angleName || `Ad ${ad.id.slice(0, 6)}`,
+                            success: false,
+                            error: 'Not started: Meta request limit',
+                            errorDetail: RATE_LIMIT_ADVICE,
+                        });
+                    }
+                });
+            }
 
             setPublishResults(results);
 
@@ -1032,6 +1108,9 @@ export function PublishWizard({
                 adsCompleted: results.length,
                 adsInFlight: 0,
                 currentAdName: undefined,
+                currentAdStage: undefined,
+                currentMediaName: undefined,
+                currentMediaType: undefined,
             } : prev);
 
             // Report any successful results not yet persisted incrementally
@@ -1254,7 +1333,7 @@ export function PublishWizard({
                                     className="flex items-center gap-2 px-4 py-2 rounded-lg bg-red-500/20 text-red-400 border border-red-500/30 hover:bg-red-500/30 hover:text-red-300 transition-colors font-medium text-sm disabled:opacity-60"
                                 >
                                     <StopCircle className="w-4 h-4" />
-                                    {isStopping ? 'Stopping (finishing in-flight)...' : 'Stop Publishing'}
+                                    {isStopping ? 'Stopping...' : 'Stop Publishing'}
                                 </button>
                             )}
                             {publishResults && (

@@ -129,19 +129,66 @@ export function ReviewPublishStep({
                             </div>
                         )}
 
-                        {/* Ads Step */}
-                        <div className="flex items-center gap-3">
+                        {/* Phase 1: Upload Unique Media */}
+                        {(publishProgress.mediaTotal ?? 0) > 0 && (
+                            <div className="flex items-start gap-3">
+                                {publishProgress.assetsStatus === 'done' ? (
+                                    <CheckCircle className="w-5 h-5 text-green-500 flex-shrink-0 mt-0.5" />
+                                ) : publishProgress.assetsStatus === 'stopped' ? (
+                                    <StopCircle className="w-5 h-5 text-amber-500 flex-shrink-0 mt-0.5" />
+                                ) : publishProgress.currentStep === 'assets' ? (
+                                    <Loader2 className="w-5 h-5 text-cyan-500 animate-spin flex-shrink-0 mt-0.5" />
+                                ) : (
+                                    <Circle className="w-5 h-5 text-foreground-muted/50 flex-shrink-0 mt-0.5" />
+                                )}
+                                <div className="flex-1 min-w-0">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <span className={`text-sm ${publishProgress.assetsStatus === 'done' ? 'text-green-400' : publishProgress.assetsStatus === 'stopped' ? 'text-amber-400' : publishProgress.currentStep === 'assets' ? 'text-cyan-400' : 'text-foreground-muted'}`}>
+                                            {publishProgress.assetsStatus === 'done'
+                                                ? `Uploaded Media (${publishProgress.mediaCompleted ?? publishProgress.mediaTotal}/${publishProgress.mediaTotal})`
+                                                : publishProgress.assetsStatus === 'stopped'
+                                                    ? `Stopped — ${publishProgress.mediaCompleted ?? 0}/${publishProgress.mediaTotal} files uploaded`
+                                                    : `Uploading Media (${publishProgress.mediaCompleted ?? 0}/${publishProgress.mediaTotal})`
+                                            }
+                                        </span>
+                                    </div>
+
+                                    {publishProgress.currentStep === 'assets' && (
+                                        <div className="mt-2 space-y-1">
+                                            <div className="w-full h-2 bg-background rounded-full overflow-hidden">
+                                                <div
+                                                    className="h-full transition-all duration-300 bg-gradient-to-r from-cyan-500 to-blue-500"
+                                                    style={{ width: `${((publishProgress.mediaCompleted ?? 0) / (publishProgress.mediaTotal || 1)) * 100}%` }}
+                                                />
+                                            </div>
+                                            {publishProgress.pacingPct !== undefined ? (
+                                                <p className="text-xs text-amber-400 truncate">
+                                                    Pacing for Meta&apos;s limit ({publishProgress.pacingPct}% used) — resuming automatically…
+                                                </p>
+                                            ) : publishProgress.currentMediaName ? (
+                                                <p className="text-xs text-foreground-muted truncate">
+                                                    Uploading {publishProgress.currentMediaType === 'video' ? 'video' : 'image'}: {publishProgress.currentMediaName}…
+                                                </p>
+                                            ) : null}
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+                        )}
+
+                        {/* Phase 2: Publish Ads */}
+                        <div className="flex items-start gap-3">
                             {publishProgress.currentStep === 'complete' ? (
-                                <CheckCircle className="w-5 h-5 text-green-500 flex-shrink-0" />
+                                <CheckCircle className="w-5 h-5 text-green-500 flex-shrink-0 mt-0.5" />
                             ) : publishProgress.currentStep === 'stopped' ? (
-                                <StopCircle className="w-5 h-5 text-amber-500 flex-shrink-0" />
+                                <StopCircle className="w-5 h-5 text-amber-500 flex-shrink-0 mt-0.5" />
                             ) : publishProgress.currentStep === 'ads' ? (
-                                <Loader2 className="w-5 h-5 text-cyan-500 animate-spin flex-shrink-0" />
+                                <Loader2 className="w-5 h-5 text-cyan-500 animate-spin flex-shrink-0 mt-0.5" />
                             ) : (
-                                <Circle className="w-5 h-5 text-foreground-muted/50 flex-shrink-0" />
+                                <Circle className="w-5 h-5 text-foreground-muted/50 flex-shrink-0 mt-0.5" />
                             )}
-                            <div className="flex-1">
-                                <div className="flex items-center justify-between">
+                            <div className="flex-1 min-w-0">
+                                <div className="flex items-center justify-between gap-2">
                                     <span className={`text-sm ${publishProgress.currentStep === 'complete' ? 'text-green-400' : publishProgress.currentStep === 'stopped' ? 'text-amber-400' : publishProgress.currentStep === 'ads' ? 'text-cyan-400' : 'text-foreground-muted'}`}>
                                         {publishProgress.currentStep === 'stopped'
                                             ? `Stopped — ${publishProgress.adsCompleted}/${publishProgress.adsTotal} ads published`
@@ -159,12 +206,21 @@ export function ReviewPublishStep({
                                                     ? 'bg-gradient-to-r from-amber-500 to-amber-600'
                                                     : 'bg-gradient-to-r from-cyan-500 to-blue-500'
                                                     }`}
-                                                style={{ width: `${(publishProgress.adsCompleted / publishProgress.adsTotal) * 100}%` }}
+                                                style={{ width: `${(publishProgress.adsCompleted / (publishProgress.adsTotal || 1)) * 100}%` }}
                                             />
                                         </div>
-                                        {publishProgress.currentStep === 'ads' && (publishProgress.adsInFlight ?? 0) > 0 && (
+                                        {publishProgress.currentStep === 'ads' && publishProgress.pacingPct !== undefined ? (
+                                            <p className="text-xs text-amber-400 truncate">
+                                                Pacing for Meta&apos;s limit ({publishProgress.pacingPct}% used) — resuming automatically…
+                                            </p>
+                                        ) : publishProgress.currentStep === 'ads' && publishProgress.currentAdName && (
                                             <p className="text-xs text-foreground-muted truncate">
-                                                Publishing {publishProgress.adsInFlight} ad{publishProgress.adsInFlight === 1 ? '' : 's'} simultaneously…
+                                                {publishProgress.currentAdStage === 'checking-video'
+                                                    ? `Checking video readiness for ${publishProgress.currentAdName}…`
+                                                    : publishProgress.currentAdStage === 'renaming'
+                                                        ? `Finishing ${publishProgress.currentAdName}…`
+                                                        : `Creating ${publishProgress.currentAdName} in Meta…`
+                                                }
                                             </p>
                                         )}
                                     </div>

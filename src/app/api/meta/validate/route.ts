@@ -7,10 +7,11 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/server/verifyAuth';
 import { requireMetaToken } from '@/lib/server/metaAuth';
 import { logger, serializeError } from '@/lib/logger';
+import { noteMetaUsage, withMetaUsage } from '@/lib/server/metaUsage';
 
 import { GRAPH_API_BASE } from '@/lib/meta/constants';
 
-export async function POST(request: NextRequest) {
+export const POST = withMetaUsage(async (request: NextRequest) => {
     const authed = await requireAuth(request);
     if (authed instanceof NextResponse) return authed;
 
@@ -30,6 +31,7 @@ export async function POST(request: NextRequest) {
         );
 
         const result = await response.json();
+        noteMetaUsage(response, 'validate', !response.ok || !!result.error);
 
         if (!response.ok || result.error) {
             logger.warn('auth', 'Meta token validation failed', { error: result.error });
@@ -60,4 +62,4 @@ export async function POST(request: NextRequest) {
             { status: 500 }
         );
     }
-}
+});

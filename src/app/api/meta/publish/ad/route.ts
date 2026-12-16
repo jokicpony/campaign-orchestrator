@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/server/verifyAuth';
-import { isMetaId } from '@/lib/server/ids';
+import { isMetaId, pickMetaThumbnails } from '@/lib/server/ids';
 import { requireMetaToken } from '@/lib/server/metaAuth';
 import { metaErrorResponse, metaGraphRequest } from '@/lib/server/metaGraph';
 import { safeHttpUrl } from '@/lib/url';
@@ -8,7 +8,7 @@ import { logger, serializeError, serializeMetaError } from '@/lib/logger';
 import crypto from 'crypto';
 
 import { MetaGraphError } from '@/lib/meta/client';
-import { waitForVideoReady, VIDEO_WAIT_SECONDS } from '@/lib/server/metaVideo';
+import { waitForVideoReady, VIDEO_WAIT_SECONDS, type VideoReadiness } from '@/lib/server/metaVideo';
 import { CAROUSEL_MIN_CARDS, CAROUSEL_MAX_CARDS } from '@/types/ad-types';
 import {
     buildMediaSourcingSpec,
@@ -30,6 +30,7 @@ import {
     PUBLISHABLE_AD_TYPES,
     type CarouselCard,
 } from '@/lib/meta/adCreatives';
+import { withMetaUsage } from '@/lib/server/metaUsage';
 
 // Video-readiness polling can wait up to VIDEO_WAIT_MS before the two Meta
 // creation calls even start — give the function room beyond the plan default.
@@ -113,15 +114,16 @@ async function publishSized(opts: {
     headlines: string[];
     sizes: SingleSize<MultiMediaItem>[];
     sid: string;
+    videoReady: (videoId: string) => Promise<VideoReadiness>;
 }): Promise<NextResponse> {
-    const { type, accessToken, adAccountId, adName, sizes, sid } = opts;
+    const { type, adAccountId, accessToken, adName, sizes, sid, videoReady } = opts;
     const items = sizes.map(s => s.asset);
     const isVideo = type === 'video';
     const idOf = (item: MultiMediaItem) => (isVideo ? item.videoId : item.hash)!;
 
     const thumbnails: (string | null)[] = items.map(() => null);
     if (isVideo) {
-        const checks = await Promise.all(items.map(v => waitForVideoReady(accessToken, v.videoId!, sid)));
+        const checks = await Promise.all(items.map(v => videoReady(v.videoId!)));
         const failed = checks.findIndex(r => r.status !== 'ready');
         if (failed >= 0) {
             const label = mediaLabel(items[failed], failed);
@@ -246,7 +248,7 @@ async function publishSized(opts: {
  * Publish an ad (always PAUSED) to an existing campaign/ad set.
  * Supports multi_media, carousel, single_image, and single_video (1–3 sizes).
  */
-export async function POST(request: NextRequest) {
+export const POST = withMetaUsage(async (request: NextRequest) => {
     const authed = await requireAuth(request);
     if (authed instanceof NextResponse) return authed;
 
@@ -362,6 +364,18 @@ export async function POST(request: NextRequest) {
         }
 
         const sid = crypto.randomBytes(4).toString('hex');
+
+        // The wizard waits for every video once per batch and sends back the
+        // thumbnails Meta gave it, so a video it confirmed costs no Graph call
+        // here. Any other video is checked (and waited on) as before.
+        const confirmedThumbnails = pickMetaThumbnails(body.videoThumbnails);
+        const videoReady = (videoId: string): Promise<VideoReadiness> => {
+            const thumbnailUrl = confirmedThumbnails.get(videoId);
+            return thumbnailUrl
+                ? Promise.resolve({ status: 'ready', thumbnailUrl })
+                : waitForVideoReady(accessToken, videoId, sid, request.signal);
+        };
+
         const isSingleAd = adType === 'single_image' || adType === 'single_video';
         const singleSizes = isSingleAd
             ? singleAdSizes(normalizeMediaItems(media).items.map(item => ({
@@ -393,7 +407,7 @@ export async function POST(request: NextRequest) {
                 accessToken, adAccountId, adSetId, adName, pageId, instagramActorId, pixelId,
                 destinationUrl, callToAction, urlParameters, enhancements,
                 primaryTexts: primaryTexts as string[], headlines: headlines as string[],
-                sizes: sized, sid,
+                sizes: sized, sid, videoReady,
             });
         }
 
@@ -413,7 +427,7 @@ export async function POST(request: NextRequest) {
             const videoChecks = await Promise.all(
                 items.map(item =>
                     item.type === 'video' && item.videoId
-                        ? waitForVideoReady(accessToken, item.videoId, sid)
+                        ? videoReady(item.videoId)
                         : Promise.resolve(null)
                 )
             );
@@ -549,7 +563,7 @@ export async function POST(request: NextRequest) {
             const videoChecks = await Promise.all(
                 carouselCards.map(card =>
                     card.type === 'video' && card.videoId
-                        ? waitForVideoReady(accessToken, card.videoId, sid)
+                        ? videoReady(card.videoId)
                         : Promise.resolve(null)
                 )
             );
@@ -598,7 +612,7 @@ export async function POST(request: NextRequest) {
 
             if (adType === 'single_video' && firstVideoId) {
                 logger.info('publish', 'Polling video processing status', { sid, videoId: firstVideoId });
-                const result = await waitForVideoReady(accessToken, firstVideoId, sid);
+                const result = await videoReady(firstVideoId);
                 if (result.status === 'error') {
                     return NextResponse.json(
                         { error: 'Video failed processing on Meta. Please re-upload it.', sid },
@@ -651,4 +665,4 @@ export async function POST(request: NextRequest) {
         logger.error('publish', 'Publish error', { error: serializeError(error) });
         return NextResponse.json({ error: 'Failed to publish ad' }, { status: 500 });
     }
-}
+});

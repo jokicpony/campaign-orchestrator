@@ -3,6 +3,7 @@ import { requireAuth } from '@/lib/server/verifyAuth';
 import { isDriveFileId, isMetaId } from '@/lib/server/ids';
 import { requireMetaToken } from '@/lib/server/metaAuth';
 import { readResponseBytes } from '@/lib/server/streamBody';
+import { noteMetaUsage, noteMetaUsageReading, withMetaUsage } from '@/lib/server/metaUsage';
 import { logger, serializeError, serializeMetaError } from '@/lib/logger';
 
 import { GRAPH_API_BASE } from '@/lib/meta/constants';
@@ -36,7 +37,7 @@ export const maxDuration = 300;
  *   fileName: string,
  * }
  */
-export async function POST(request: NextRequest) {
+export const POST = withMetaUsage(async (request: NextRequest) => {
     const authed = await requireAuth(request);
     if (authed instanceof NextResponse) return authed;
 
@@ -139,6 +140,7 @@ export async function POST(request: NextRequest) {
                     success: false,
                     error: `Transcode function answered ${functionRes.status}`,
                 }));
+                noteMetaUsageReading(functionData.metaUsage, 'transcode-upload', !functionRes.ok || !functionData.success);
 
                 if (!functionRes.ok || !functionData.success) {
                     logger.error('upload', 'Transcode function error', {
@@ -229,6 +231,7 @@ export async function POST(request: NextRequest) {
             );
 
             const metaData = await metaResponse.json().catch(() => ({}));
+            noteMetaUsage(metaResponse, 'upload', !metaResponse.ok || !!metaData.error);
 
             if (!metaResponse.ok || metaData.error) {
                 logger.error('upload', 'Meta image upload error', { metaError: serializeMetaError(metaData) });
@@ -303,6 +306,7 @@ export async function POST(request: NextRequest) {
             );
 
             const metaData = await metaResponse.json().catch(() => ({}));
+            noteMetaUsage(metaResponse, 'upload', !metaResponse.ok || !!metaData.error);
 
             if (!metaResponse.ok || metaData.error) {
                 logger.error('upload', 'Meta video upload error', { metaError: serializeMetaError(metaData) });
@@ -340,4 +344,4 @@ export async function POST(request: NextRequest) {
             { status: 500 }
         );
     }
-}
+});

@@ -51,14 +51,35 @@ never touches the file.
   tokens, which the request carries — the function has no Google or Meta
   credentials of its own. Without `VIDEO_TRANSCODE_FUNCTION_URL` every video
   takes the direct path.
-- **Videos must finish processing before an ad can use them.** The wizard waits
-  for each video once per batch through `/api/meta/video-ready`, which polls
-  for up to 4 minutes (every 5 s, easing to 15 s); if still processing, the
-  wizard asks again twice (about 12 minutes total). A Graph error while polling
-  (such as a rate limit) stops the poll immediately. A video that reports
-  *failed processing* or *expired* must be re-uploaded; retrying won't help.
-  The thumbnail is the `is_preferred` one from `/{video}/thumbnails` — the
-  video's `picture` is only 160×160.
+- **Two-phase batch publish.** To stay under Meta's Development-tier rate
+  limits without wasting polling calls, the wizard splits a batch into two
+  phases: (1) **Uploading Media** — uploads all unique videos across the batch
+  strictly one at a time (so Meta processes earlier videos in the background
+  while later ones upload/transcode), followed by unique images two at a time;
+  (2) **Publishing Ads** — publishes ads one at a time using the uploaded
+  media.
+- **Videos must finish processing before an ad can use them.** The wizard runs
+  one checker per batch (`src/lib/meta/videoChecker.ts`): every 10 s it asks
+  `/api/meta/video-ready` about one video still processing (a single Graph call
+  using `fields=status,picture,thumbnails{id,is_preferred,uri}`), rotating
+  through them, and when one is ready it checks the next straight away. Because
+  Phase 1 uploads videos serially first, earlier videos are usually ready on
+  the very first check; each video gets up to 12 minutes. The thumbnails go to
+  the publish route with the ad, which reads only videos it got no Meta CDN
+  thumbnail for (and waits up to 4 minutes for those). A Graph error (such as
+  a rate limit) stops the wait immediately. A video that reports *failed
+  processing* or *expired* must be re-uploaded; retrying won't help. The
+  thumbnail is the `is_preferred` one from `thumbnails` — the video's `picture`
+  is only 160×160.
+- **Rate limits & pacing.** Code 17 (subcode 2446079) is Meta's Ads Management
+  score per app and ad account: reads cost 1 point, writes 3, capped at 60 per
+  5 minutes on the Development tier and 9,000 on Standard. Every Graph
+  response's usage headers go through `noteMetaUsage`
+  (`src/lib/server/metaUsage.ts`) — including chunked video uploads in
+  `functions/transcode-and-upload`. Routes wrapped in `withMetaUsage` return
+  `x-meta-usage` to the browser (shared across picker calls and back-to-back
+  batches), and `metaPacer.ts` serializes calls past 50% and pauses to let the
+  5-minute window drain past 75%.
 
 ## Ads, by type
 

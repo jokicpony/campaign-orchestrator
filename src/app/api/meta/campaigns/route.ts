@@ -7,10 +7,12 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireAuth } from '@/lib/server/verifyAuth';
 import { isMetaId } from '@/lib/server/ids';
 import { requireMetaToken } from '@/lib/server/metaAuth';
-import { getCampaigns, isMetaTokenError } from '@/lib/meta/client';
+import { getCampaigns, isMetaTokenError, MetaGraphError } from '@/lib/meta/client';
+import { isMetaRateLimit, looksRateLimited } from '@/lib/meta/rateLimit';
 import { logger, serializeError } from '@/lib/logger';
+import { withMetaUsage } from '@/lib/server/metaUsage';
 
-export async function POST(request: NextRequest) {
+export const POST = withMetaUsage(async (request: NextRequest) => {
     const authed = await requireAuth(request);
     if (authed instanceof NextResponse) return authed;
 
@@ -47,9 +49,17 @@ export async function POST(request: NextRequest) {
             );
         }
 
+        // A rate limit clears by waiting; say so instead of Meta's bare message.
+        if (error instanceof MetaGraphError && (isMetaRateLimit(error.code) || looksRateLimited(error.message))) {
+            return NextResponse.json(
+                { error: "Meta's request limit was hit. Wait 10–15 minutes, then try again." },
+                { status: 429 }
+            );
+        }
+
         return NextResponse.json(
             { error: message },
             { status: 500 }
         );
     }
-}
+});
